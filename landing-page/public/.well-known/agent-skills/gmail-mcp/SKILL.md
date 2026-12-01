@@ -41,5 +41,5 @@ Add the MCP server to your client, then discover its tools.
 ## Learn more
 
 - Full description for LLMs: `https://gmailmcp.com/llms-full.txt`
-- Human documentation: `https://example.com/docs`
+- Human documentation: `https://gmailmcp.com/docs`
 - Source code: `https://github.com/Miyamura80/MCP-Template`

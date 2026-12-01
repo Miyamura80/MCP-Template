@@ -3,12 +3,18 @@
 import shutil
 import subprocess
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 from dotenv import dotenv_values
 
-from models.doctor import CheckResultModel, DoctorInput, DoctorResult
+from models.doctor import (
+    CheckResultModel,
+    DoctorFixInput,
+    DoctorInput,
+    DoctorResult,
+    DoctorStreamInput,
+)
 from services import service
 
 _ROOT_DIR = Path(__file__).parent.parent
@@ -202,14 +208,15 @@ def _check_prek_hooks() -> CheckResultModel:
 
 
 def _check_git_repo() -> CheckResultModel:
-    git_dir = _ROOT_DIR / ".git"
+    # `.git` is a directory in a normal clone but a file ("gitdir: ...") in a
+    # git worktree or submodule; either one means this is a git checkout.
+    git_path = _ROOT_DIR / ".git"
+    found = git_path.exists()
     return CheckResultModel(
         name="Git repo",
-        status="pass" if git_dir.is_dir() else "fail",
-        message="git repository found"
-        if git_dir.is_dir()
-        else ".git/ directory not found",
-        detail=f"checked {git_dir}",
+        status="pass" if found else "fail",
+        message="git repository found" if found else ".git not found",
+        detail=f"checked {git_path}",
     )
 
 
@@ -275,6 +282,24 @@ _FIXERS: dict[str, Callable[[], bool]] = {
 }
 
 
+def _run_checks() -> list[CheckResultModel]:
+    return [check_fn() for check_fn in _ALL_CHECKS]
+
+
+def _apply_fixers(results: list[CheckResultModel]) -> bool:
+    """Run every applicable fixer; return True if any of them succeeded."""
+    fixed_any = False
+    for r in results:
+        if r.status != "pass" and r.fixable and r.name in _FIXERS and _FIXERS[r.name]():
+            fixed_any = True
+    return fixed_any
+
+
+def _to_result(results: list[CheckResultModel]) -> DoctorResult:
+    has_failures = any(r.status == "fail" for r in results)
+    return DoctorResult(checks=results, has_failures=has_failures)
+
+
 @service(
     name="doctor",
     description="Run health checks on the project environment",
@@ -282,20 +307,50 @@ _FIXERS: dict[str, Callable[[], bool]] = {
     output_model=DoctorResult,
 )
 def doctor(input: DoctorInput) -> DoctorResult:
-    results = [check_fn() for check_fn in _ALL_CHECKS]
+    """Pure read: run every check and report. Fixing lives in ``doctor_fix``."""
+    return _to_result(_run_checks())
 
-    if input.fix:
-        fixed_any = False
-        for r in results:
-            if (
-                r.status != "pass"
-                and r.fixable
-                and r.name in _FIXERS
-                and _FIXERS[r.name]()
-            ):
-                fixed_any = True
-        if fixed_any:
-            results = [check_fn() for check_fn in _ALL_CHECKS]
 
-    has_failures = any(r.status == "fail" for r in results)
-    return DoctorResult(checks=results, has_failures=has_failures)
+@service(
+    name="doctor_fix",
+    description="Run health checks and attempt to auto-fix fixable issues",
+    input_model=DoctorFixInput,
+    output_model=DoctorResult,
+    mutating=True,
+)
+def doctor_fix(input: DoctorFixInput) -> DoctorResult:
+    """Mutating variant: check, apply fixers (uv sync, .env scaffold, prek
+    install), then re-check. Split from ``doctor`` so the plain health check
+    stays a pure read (no Idempotency-Key needed) while the fixer path gets
+    REST idempotency enforcement.
+    """
+    results = _run_checks()
+    if _apply_fixers(results):
+        results = _run_checks()
+    return _to_result(results)
+
+
+def iter_doctor(input: DoctorStreamInput) -> Iterator[CheckResultModel]:
+    """Yield each ``CheckResultModel`` as it completes - streaming variant of ``doctor``.
+
+    Several checks shell out (``_check_deps_synced`` waits up to 30s on
+    ``uv sync --dry-run``), so a unary caller blocks until every check is done.
+    This generator lets a transport surface each result the moment it lands.
+
+    In ``--fix`` mode it yields the initial pass first, then applies the fixers
+    and yields the re-checked results, so a consumer sees the full progression.
+    The pure ``doctor`` service is intentionally left unchanged and stays the
+    shared entry point for CLI/MCP/API; only the SSE route uses this generator.
+    """
+    results: list[CheckResultModel] = []
+    for check_fn in _ALL_CHECKS:
+        result = check_fn()
+        results.append(result)
+        yield result
+
+    if not input.fix:
+        return
+
+    if _apply_fixers(results):
+        for check_fn in _ALL_CHECKS:
+            yield check_fn()

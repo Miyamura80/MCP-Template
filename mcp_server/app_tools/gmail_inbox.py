@@ -24,8 +24,12 @@ from models.gmail import (
     GmailCurateInboxInput,
     GmailCurateInboxResult,
     GmailDraft,
+    GmailFetchImageResult,
     GmailGetThreadInput,
     GmailThread,
+)
+from services.gmail_curate_svc import (
+    gmail_curate_inbox as _gmail_curate_inbox,
 )
 from services.gmail_drafts_svc import (
     GmailReplyInput,
@@ -47,9 +51,6 @@ from services.gmail_messages_svc import (
     gmail_archive_thread as _gmail_archive_thread,
 )
 from services.gmail_messages_svc import (
-    gmail_curate_inbox as _gmail_curate_inbox,
-)
-from services.gmail_messages_svc import (
     gmail_get_thread as _gmail_get_thread,
 )
 from services.gmail_messages_svc import (
@@ -61,12 +62,15 @@ from services.gmail_messages_svc import (
 from services.gmail_messages_svc import (
     gmail_unmark_thread_done as _gmail_unmark_thread_done,
 )
+from services.image_proxy import (
+    fetch_remote_image as _fetch_remote_image,
+)
 
 _APP_META = {"ui": {"visibility": ["app"]}}
 
 
 @mcp.tool(
-    name="gmail_inbox.refresh",
+    name="gmail_inbox_refresh",
     description="Re-run gmail_curate_inbox (called by the inbox reader app).",
     meta=_APP_META,
 )
@@ -82,17 +86,23 @@ def refresh(
 
 
 @mcp.tool(
-    name="gmail_inbox.open_thread",
+    name="gmail_inbox_open_thread",
     description="Fetch a single thread for the inbox reader app.",
     meta=_APP_META,
 )
 def open_thread(thread_id: str, user_id: str = "") -> GmailThread:
     uid = guard_user_id(user_id)
-    return _gmail_get_thread(GmailGetThreadInput(user_id=uid, thread_id=thread_id))
+    # The reader iframe renders inline images and attachment previews, so it
+    # needs the full bytes the model-facing gmail_get_thread omits by default.
+    return _gmail_get_thread(
+        GmailGetThreadInput(
+            user_id=uid, thread_id=thread_id, include_attachment_data=True
+        )
+    )
 
 
 @mcp.tool(
-    name="gmail_inbox.mark_read",
+    name="gmail_inbox_mark_read",
     description="Mark a thread as read (removes the UNREAD label).",
     meta=_APP_META,
 )
@@ -104,7 +114,7 @@ def mark_read(thread_id: str, user_id: str = "") -> GmailMarkReadResult:
 
 
 @mcp.tool(
-    name="gmail_inbox.archive",
+    name="gmail_inbox_archive",
     description="Archive a thread (removes the INBOX label).",
     meta=_APP_META,
 )
@@ -116,7 +126,7 @@ def archive(thread_id: str, user_id: str = "") -> GmailArchiveResult:
 
 
 @mcp.tool(
-    name="gmail_inbox.reply",
+    name="gmail_inbox_reply",
     description="Create a reply draft on a thread (the composer app opens it next).",
     meta=_APP_META,
 )
@@ -133,7 +143,7 @@ def reply(
 
 
 @mcp.tool(
-    name="gmail_inbox.forward",
+    name="gmail_inbox_forward",
     description="Create a forward draft for a message in a thread.",
     meta=_APP_META,
 )
@@ -157,7 +167,7 @@ def forward(
 
 
 @mcp.tool(
-    name="gmail_inbox.mark_done",
+    name="gmail_inbox_mark_done",
     description="Mark a thread as done (applies MCP/Done label, hides from curated inbox).",
     meta=_APP_META,
 )
@@ -169,7 +179,7 @@ def mark_done(thread_id: str, user_id: str = "") -> GmailMarkDoneResult:
 
 
 @mcp.tool(
-    name="gmail_inbox.unmark_done",
+    name="gmail_inbox_unmark_done",
     description="Remove the done marker from a thread (undo mark-done).",
     meta=_APP_META,
 )
@@ -201,7 +211,7 @@ class _FocusedEmailResult(BaseModel):
 
 
 @mcp.tool(
-    name="gmail_inbox.set_focus",
+    name="gmail_inbox_set_focus",
     description="Store which thread the user is currently viewing (called by inbox UI).",
     meta=_APP_META,
 )
@@ -244,3 +254,17 @@ def get_focused_email(user_id: str = "") -> _FocusedEmailResult:
         message_count=data.get("message_count", 0),
         messages=data.get("messages"),
     )
+
+
+@mcp.tool(
+    name="gmail_inbox_fetch_image",
+    description=(
+        "Fetch a remote image referenced by an email's HTML and return it "
+        "as base64 (called by the inbox reader app when the host CSP blocks "
+        "remote img-src)."
+    ),
+    meta=_APP_META,
+)
+def fetch_image(url: str, user_id: str = "") -> GmailFetchImageResult:
+    guard_user_id(user_id)
+    return _fetch_remote_image(url)

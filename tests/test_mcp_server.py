@@ -1,9 +1,12 @@
 """Tests for MCP server tool registration."""
 
 import asyncio
+import inspect
+import re
 from pathlib import Path
 
-from mcp.server.fastmcp import FastMCP
+from mcp.server.mcpserver import MCPServer
+from mcp.types import InputRequiredResult
 from pydantic import BaseModel
 
 from mcp_server.server import _register_app_resource, mcp
@@ -46,7 +49,7 @@ class TestMCPServer(TestTemplate):
             assert tool.output_schema is not None, f"{tool_name} missing outputSchema"
 
     def test_enhanced_output_schema_matches_output_model(self):
-        # _patch_output_schema writes into FastMCP's private registry; assert
+        # _patch_output_schema writes into the SDK's private registry; assert
         # the published schema is byte-for-byte the service output model's
         # schema, not just non-None, so an SDK upgrade that breaks the patch
         # path fails loudly here.
@@ -84,7 +87,46 @@ class TestMCPServer(TestTemplate):
         # Headless tools must not grow UI metadata.
         assert tools["gmail_send"].meta is None
         # App-only companion tools keep visibility-only metadata.
-        assert tools["gmail_inbox.refresh"].meta == {"ui": {"visibility": ["app"]}}
+        assert tools["gmail_inbox_refresh"].meta == {"ui": {"visibility": ["app"]}}
+
+    def test_tool_names_are_host_safe(self):
+        """Every tool name (app-only ones included) must be provider-safe.
+
+        MCP allows dots in tool names, but hosts that forward tools to an LLM
+        rewrite names outside OpenAI's ``^[a-zA-Z0-9_-]{1,64}$``. Goose then
+        fails to resolve an MCP App's ``callServerTool("x.y")`` against its
+        rewritten name ("tool not found", -32602). Hosts also prefix the
+        extension key (Goose: ``<key>__``), so the budget is 64 minus a
+        16-char allowance for that prefix.
+        """
+        pattern = re.compile(r"[a-zA-Z0-9_-]{1,48}")
+        names = [t.name for t in asyncio.run(mcp.list_tools())]
+        bad = [n for n in names if not pattern.fullmatch(n)]
+        assert not bad, f"tool names not host-safe: {bad}"
+
+    def test_app_frontend_tool_names_exist_on_server(self):
+        """Every tool an app calls (and dev_preview answers) is registered.
+
+        Tool names are string literals in the app sources with no type link to
+        the Python registrations; a typo or half-done rename otherwise only
+        shows up in a real host.
+        """
+        registered = {t.name for t in asyncio.run(mcp.list_tools())}
+        repo = Path(__file__).resolve().parents[1]
+        call_re = re.compile(r"callServerTool\(\s*\{\s*name:\s*\"([^\"]+)\"")
+        case_re = re.compile(r"case\s+\"([^\"]+)\":")
+        called: dict[str, str] = {}
+        for src in sorted((repo / "mcp_server/apps").glob("*/src/**/*.ts*")):
+            if ".test." in src.name:
+                continue
+            for name in call_re.findall(src.read_text()):
+                called.setdefault(name, str(src.relative_to(repo)))
+        fixtures = repo / "mcp_server/dev_preview/src/fixtures.ts"
+        for name in case_re.findall(fixtures.read_text()):
+            called.setdefault(name, str(fixtures.relative_to(repo)))
+        assert len(called) >= 20, f"scan found too few call sites: {called}"
+        unknown = {n: where for n, where in called.items() if n not in registered}
+        assert not unknown, f"apps call tools the server does not register: {unknown}"
 
     def test_enhanced_tools_do_not_publish_context_as_input(self):
         for tool_name in ("gmail_compose", "gmail_curate_inbox", "gmail_get_thread"):
@@ -94,9 +136,84 @@ class TestMCPServer(TestTemplate):
             assert "ctx" not in tool.parameters.get("properties", {})
             assert "ctx" not in tool.parameters.get("required", [])
 
+    def test_every_tool_takes_one_keyword_only_optional_ctx(self):
+        # Headless and enhanced wrappers share one ctx convention (#255).
+        for name in ("gmail_send", "gmail_compose"):
+            tool = mcp._tool_manager._tools[name]
+            assert tool.context_kwarg == "ctx"
+            ctx = inspect.signature(tool.fn).parameters["ctx"]
+            assert ctx.kind is inspect.Parameter.KEYWORD_ONLY
+            assert ctx.default is None
+            assert "ctx" not in tool.parameters.get("properties", {})
+
+    def test_default_factory_fields_resolve_to_concrete_defaults(self):
+        # Regression: inspect.signature() renders a Pydantic default_factory
+        # field with the private <factory> sentinel. MCPServer copies each
+        # parameter default verbatim into the tool's argument model, so an
+        # unresolved sentinel is handed back as the value when the caller omits
+        # the field, failing validation ("Input should be a valid list ...
+        # input_value=<factory>") and making the field effectively required.
+        # _apply_tool_signature must resolve the factory to a concrete default.
+        for tool_name, tool in mcp._tool_manager._tools.items():
+            arg_model = tool.fn_metadata.arg_model
+            for name, field in arg_model.model_fields.items():
+                default_repr = repr(field.default)
+                assert "<factory>" not in default_repr, (
+                    f"{tool_name}.{name} leaks the default_factory sentinel "
+                    f"into its tool schema: {default_repr}"
+                )
+
+    def test_reply_to_thread_attachments_optional_without_factory_sentinel(self):
+        # Concrete end-to-end guard for the reported gmail_reply_to_thread bug:
+        # validating the tool's argument model with attachments omitted must
+        # yield a real empty list, and building the service input from it must
+        # not raise.
+        from services.gmail_drafts_svc import GmailReplyInput  # noqa: PLC0415
+
+        arg_model = mcp._tool_manager._tools[
+            "gmail_reply_to_thread"
+        ].fn_metadata.arg_model
+        validated = arg_model.model_validate({"thread_id": "t1"}).model_dump()
+        assert validated["attachments"] == []
+        # Downstream construction that previously raised the validation error.
+        assert GmailReplyInput(**validated).attachments == []
+
+    def test_resolve_signature_default_covers_all_factory_forms(self):
+        # Unit-covers _resolve_signature_default across every branch, including
+        # the validated-data factory form no shipped input model exercises yet.
+        import inspect  # noqa: PLC0415
+
+        from pydantic import Field  # noqa: PLC0415
+
+        from mcp_server._tool_factory import _resolve_signature_default  # noqa: PLC0415
+
+        class _Model(BaseModel):
+            plain: str = "x"
+            zero: list[str] = Field(default_factory=list)
+            validated: str = Field(default_factory=lambda data: "derived")
+
+        params = inspect.signature(_Model).parameters
+        fields = _Model.model_fields
+
+        # No FieldInfo, or a field without a factory -> keep the signature default.
+        assert _resolve_signature_default(params["plain"], None) == "x"
+        assert _resolve_signature_default(params["plain"], fields["plain"]) == "x"
+
+        # Zero-arg factory resolves and yields a fresh object each call.
+        first = _resolve_signature_default(params["zero"], fields["zero"])
+        second = _resolve_signature_default(params["zero"], fields["zero"])
+        first.append("mutated")
+        assert first == ["mutated"] and second == []
+
+        # Validated-data factory form is dispatched by arity, not a caught error.
+        assert (
+            _resolve_signature_default(params["validated"], fields["validated"])
+            == "derived"
+        )
+
 
 class TestMCPServerIntegration(TestTemplate):
-    """End-to-end integration tests calling tools through the registered FastMCP wrapper."""
+    """End-to-end integration tests calling tools through the registered MCPServer wrapper."""
 
     def test_app_resources_registered_and_serve_html(self):
         resources = asyncio.run(mcp.list_resources())
@@ -105,8 +222,12 @@ class TestMCPServerIntegration(TestTemplate):
         # only assert that whatever ui:// resources are registered serve HTML.
         ui_uris = [u for u in uris if u.startswith("ui://mymcp/")]
         assert ui_uris, "expected at least one ui://mymcp/ resource registered"
+        # apps/_shared/ is source the apps import, not an app.
+        assert "ui://mymcp/_shared" not in uris
         for uri in ui_uris:
-            contents = list(asyncio.run(mcp.read_resource(uri)))
+            read = asyncio.run(mcp.read_resource(uri))
+            assert not isinstance(read, InputRequiredResult)
+            contents = list(read)
             assert len(contents) == 1
             text = str(contents[0].content)
             assert text.lstrip().lower().startswith("<!doctype html>")
@@ -114,13 +235,15 @@ class TestMCPServerIntegration(TestTemplate):
     def test_missing_app_build_serves_stub_comment(self):
         # Edge case A1 (mcp_server/MCP_UI_EDGE_CASES.md): an app dir without a
         # built dist/mcp-app.html must serve an HTML comment stub, not crash.
-        test_mcp = FastMCP("test_stub")
+        test_mcp = MCPServer("test_stub")
         missing = Path("/nonexistent/test_app/dist/mcp-app.html")
         _register_app_resource(
             test_mcp, "ui://mymcp/test_stub_app", missing, "test_stub_app"
         )
 
-        contents = list(asyncio.run(test_mcp.read_resource("ui://mymcp/test_stub_app")))
+        read = asyncio.run(test_mcp.read_resource("ui://mymcp/test_stub_app"))
+        assert not isinstance(read, InputRequiredResult)
+        contents = list(read)
         assert len(contents) == 1
         text = str(contents[0].content)
         assert text.startswith("<!--")

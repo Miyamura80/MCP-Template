@@ -22,16 +22,32 @@ if [ -n "${CLAUDE_ENV_FILE:-}" ] && ! grep -qF "$path_line" "$CLAUDE_ENV_FILE" 2
   echo "$path_line" >> "$CLAUDE_ENV_FILE"
 fi
 
-# pyproject.toml requires uv >= 0.9.17 for the relative `exclude-newer`
-# supply-chain quarantine. Older uv can't parse it and rewrites uv.lock on
-# every invocation, which makes prek fail every commit. Upgrade from PyPI
-# (uv's own self-update path hits GitHub rate limits in sandboxed networks).
-REQUIRED_UV="0.9.17"
+# pyproject.toml requires uv >= 0.13.5: >= 0.9.17 for the relative `exclude-newer`
+# supply-chain quarantine (older uv can't parse it and rewrites uv.lock on
+# every invocation, which makes prek fail every commit), and 0.13.5 because it
+# rejects chains containing the compromised eMudhra intermediate keys (0.13.4
+# only dropped the eMudhra CA root, GHSA-hq85-5cpj-mr62).
+# Upgrade from PyPI (uv's own self-update path hits GitHub rate limits in
+# sandboxed networks).
+REQUIRED_UV="0.13.5"
 current_uv="$(uv --version 2>/dev/null | awk '{print $2}')"
 if [ -z "$current_uv" ] || [ "$(printf '%s\n%s\n' "$REQUIRED_UV" "$current_uv" | sort -V | head -1)" != "$REQUIRED_UV" ]; then
   uv tool install --force "uv>=${REQUIRED_UV}"
   hash -r
 fi
+
+# Keep the lint/format toolchain on the latest stable release. Unlike uv above
+# (pinned to a floor for a specific feature), ruff and ty ship fixes frequently
+# and we always want the newest stable build. `uv tool install` pulls the latest
+# from PyPI on first use; `uv tool upgrade` refreshes an existing install.
+for tool in ruff ty; do
+  if uv tool list 2>/dev/null | grep -q "^${tool} "; then
+    uv tool upgrade "$tool"
+  else
+    uv tool install "$tool"
+  fi
+done
+hash -r
 
 # Sync Python dependencies (idempotent; no-op when already in sync).
 uv sync

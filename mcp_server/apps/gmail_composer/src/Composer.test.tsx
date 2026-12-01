@@ -1,15 +1,61 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { act, render, screen, waitFor, fireEvent } from "@testing-library/react";
-import { Composer, type Draft } from "./Composer";
+import { Composer, type Draft, type Thread } from "./Composer";
 
 function makeMcpApp(callResult: unknown = null) {
   const callServerTool = vi.fn(async () => callResult);
+  const updateModelContext = vi.fn(
+    async (_args: { content: Array<{ type: "text"; text: string }> }) => ({}),
+  );
   const app = {
     ontoolresult: undefined as ((raw: unknown) => void) | undefined,
     callServerTool,
+    updateModelContext,
   };
-  return { app, callServerTool };
+  return { app, callServerTool, updateModelContext };
 }
+
+// Installs a matchMedia stub so useIsMobile() resolves deterministically.
+// jsdom ships no matchMedia, so tests without this helper exercise the
+// desktop path (the graceful fallback in useIsMobile). Uses vi.stubGlobal so
+// unstubAllGlobals restores the original absence without us hand-deleting a
+// global we don't own.
+function mockViewport(isMobile: boolean) {
+  vi.stubGlobal(
+    "matchMedia",
+    vi.fn().mockImplementation((query: string) => ({
+      matches: isMobile,
+      media: query,
+      onchange: null,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      dispatchEvent: vi.fn(),
+    })),
+  );
+}
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
+
+const threadDraft: Draft = {
+  draft_id: "d-thread",
+  from: "alice@example.com",
+  to: "bob@example.com",
+  subject: "Re: Project",
+  body: "Reply body",
+  thread_id: "t-1",
+};
+
+const sampleThread: Thread = {
+  thread_id: "t-1",
+  messages: [
+    { message_id: "m-1", from: "bob@example.com", body_text: "First message" },
+    { message_id: "m-2", from: "alice@example.com", body_text: "Second message" },
+  ],
+};
 
 const sampleDraft: Draft = {
   draft_id: "d-1",
@@ -55,7 +101,7 @@ describe("Composer", () => {
         await vi.advanceTimersByTimeAsync(900);
       });
       expect(callServerTool).toHaveBeenCalledWith({
-        name: "gmail_composer.save_draft",
+        name: "gmail_composer_save_draft",
         arguments: expect.objectContaining({
           draft_id: "d-1",
           subject: "Updated",
@@ -66,7 +112,7 @@ describe("Composer", () => {
     }
   });
 
-  it("Send button calls gmail_composer.send with current field values", async () => {
+  it("Send button calls gmail_composer_send with current field values", async () => {
     const sendResult = { structuredContent: { message_id: "msg-99" } };
     const { app, callServerTool } = makeMcpApp(sendResult);
     render(<Composer mcpApp={app} />);
@@ -76,7 +122,7 @@ describe("Composer", () => {
     fireEvent.click(screen.getByRole("button", { name: /^send$/i }));
     await waitFor(() => {
       expect(callServerTool).toHaveBeenCalledWith({
-        name: "gmail_composer.send",
+        name: "gmail_composer_send",
         arguments: expect.objectContaining({
           draft_id: "d-1",
           to: "bob@example.com",
@@ -88,8 +134,49 @@ describe("Composer", () => {
     expect(await screen.findByText(/msg-99/)).toBeInTheDocument();
   });
 
-  it("Discard with confirm calls gmail_composer.discard", async () => {
-    const { app, callServerTool } = makeMcpApp({ structuredContent: { discarded: true } });
+  it("Send pushes the final sent draft into model context", async () => {
+    const sendResult = { structuredContent: { message_id: "msg-99" } };
+    const { app, updateModelContext } = makeMcpApp(sendResult);
+    render(<Composer mcpApp={app} />);
+    act(() => {
+      app.ontoolresult?.({ structuredContent: sampleDraft });
+    });
+    // Edit the body first: the context push must carry the user's final
+    // version, not the last agent-known draft.
+    fireEvent.change(screen.getByLabelText("Body"), {
+      target: { value: "Hi Bob - edited by hand" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /^send$/i }));
+    await waitFor(() => {
+      expect(updateModelContext).toHaveBeenCalledTimes(1);
+    });
+    const text = updateModelContext.mock.calls[0][0].content[0].text;
+    expect(text).toContain("clicked Send");
+    expect(text).toContain("to: bob@example.com");
+    expect(text).toContain("subject: Hello");
+    expect(text).toContain("message_id: msg-99");
+    expect(text).toContain("Hi Bob - edited by hand");
+  });
+
+  it("Send still succeeds when the host rejects the context update", async () => {
+    const sendResult = { structuredContent: { message_id: "msg-99" } };
+    const { app } = makeMcpApp(sendResult);
+    app.updateModelContext = vi
+      .fn()
+      .mockRejectedValue(new Error("unsupported"));
+    render(<Composer mcpApp={app} />);
+    act(() => {
+      app.ontoolresult?.({ structuredContent: sampleDraft });
+    });
+    fireEvent.click(screen.getByRole("button", { name: /^send$/i }));
+    expect(await screen.findByText(/msg-99/)).toBeInTheDocument();
+    expect(screen.queryByText(/save failed/i)).not.toBeInTheDocument();
+  });
+
+  it("Discard with confirm calls gmail_composer_discard", async () => {
+    const { app, callServerTool, updateModelContext } = makeMcpApp({
+      structuredContent: { discarded: true },
+    });
     render(<Composer mcpApp={app} />);
     act(() => {
       app.ontoolresult?.({ structuredContent: sampleDraft });
@@ -98,11 +185,18 @@ describe("Composer", () => {
     fireEvent.click(screen.getByRole("button", { name: /yes, discard/i }));
     await waitFor(() => {
       expect(callServerTool).toHaveBeenCalledWith({
-        name: "gmail_composer.discard",
+        name: "gmail_composer_discard",
         arguments: { draft_id: "d-1" },
       });
     });
     expect(await screen.findByText(/discarded\./i)).toBeInTheDocument();
+    // The agent must learn the draft is gone, or it will keep referencing it.
+    await waitFor(() => {
+      expect(updateModelContext).toHaveBeenCalledTimes(1);
+    });
+    const text = updateModelContext.mock.calls[0][0].content[0].text;
+    expect(text).toContain("Discard");
+    expect(text).toContain("d-1");
   });
 
   it("auto-save failure renders an error indicator", async () => {
@@ -154,5 +248,37 @@ describe("Composer", () => {
       app.ontoolresult?.({ structuredContent: updated });
     });
     expect(screen.getByLabelText("Subject")).toHaveValue("From agent");
+  });
+
+  it("collapses the conversation by default on mobile", async () => {
+    mockViewport(true);
+    const { app } = makeMcpApp({ structuredContent: sampleThread });
+    render(<Composer mcpApp={app} />);
+    act(() => {
+      app.ontoolresult?.({ structuredContent: threadDraft });
+    });
+    const toggle = await screen.findByRole("button", { name: /conversation/i });
+    // Collapsed: the ▶ affordance shows and message bodies are not rendered.
+    expect(toggle.textContent).toContain("▶");
+    expect(screen.queryByText("Second message")).not.toBeInTheDocument();
+    // User can expand.
+    fireEvent.click(toggle);
+    expect(
+      screen.getByRole("button", { name: /conversation/i }).textContent,
+    ).toContain("▼");
+    expect(await screen.findByText("Second message")).toBeInTheDocument();
+  });
+
+  it("expands the conversation by default on desktop", async () => {
+    mockViewport(false);
+    const { app } = makeMcpApp({ structuredContent: sampleThread });
+    render(<Composer mcpApp={app} />);
+    act(() => {
+      app.ontoolresult?.({ structuredContent: threadDraft });
+    });
+    const toggle = await screen.findByRole("button", { name: /conversation/i });
+    expect(toggle.textContent).toContain("▼");
+    // Latest message is expanded by default, so its body is visible.
+    expect(await screen.findByText("Second message")).toBeInTheDocument();
   });
 });

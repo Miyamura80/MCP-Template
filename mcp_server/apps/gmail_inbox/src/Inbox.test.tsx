@@ -6,6 +6,7 @@ import {
   type CuratedThread,
   type Thread,
 } from "./Inbox";
+import { bufferToolResults } from "../../_shared/mcpApp";
 
 function makeMcpApp(opts?: {
   threadResults?: Record<string, Thread>;
@@ -15,12 +16,12 @@ function makeMcpApp(opts?: {
   const callServerTool = vi.fn(
     async (args: { name: string; arguments: Record<string, unknown> }) => {
       calls.push(args);
-      if (args.name === "gmail_inbox.open_thread") {
+      if (args.name === "gmail_inbox_open_thread") {
         const tid = args.arguments.thread_id as string;
         const t = opts?.threadResults?.[tid];
         return t ? { structuredContent: t } : null;
       }
-      if (args.name === "gmail_inbox.refresh") {
+      if (args.name === "gmail_inbox_refresh") {
         return opts?.refreshResult
           ? { structuredContent: opts.refreshResult }
           : { structuredContent: { threads: [] } };
@@ -112,7 +113,44 @@ describe("Inbox", () => {
     expect(screen.getByText("Just a hello")).toBeInTheDocument();
   });
 
-  it("clicking a row calls gmail_inbox.open_thread and renders the thread", async () => {
+  it("renders banked ledger verdicts + coverage from inbox_get_curation", async () => {
+    const { app } = makeMcpApp();
+    render(<Inbox mcpApp={app} />);
+    app.ontoolresult?.({
+      structuredContent: {
+        records: [
+          {
+            thread_id: "tL",
+            bucket: "needs_reply",
+            importance: 0.9,
+            summary: "Investor wants the updated deck by Friday",
+            suggested_action: "reply",
+            ledger_status: "curated",
+          },
+          {
+            thread_id: "tS",
+            bucket: "fyi",
+            importance: 0.4,
+            summary: "Weekly digest",
+            ledger_status: "stale",
+          },
+        ],
+        coverage: { curated: 1, stale: 1, uncurated: 3 },
+      },
+    });
+    // Summary becomes the row's primary line; the ledger row is clickable.
+    expect(
+      await screen.findByText(/Investor wants the updated deck/),
+    ).toBeInTheDocument();
+    expect(screen.getByTestId("row-tL")).toBeInTheDocument();
+    // Coverage banner surfaces the curated / stale / uncurated counts.
+    const banner = screen.getByTestId("coverage-banner");
+    expect(banner).toHaveTextContent("1 triaged");
+    expect(banner).toHaveTextContent("1 stale");
+    expect(banner).toHaveTextContent("3 not yet triaged");
+  });
+
+  it("clicking a row calls gmail_inbox_open_thread and renders the thread", async () => {
     const { app, calls } = makeMcpApp({
       threadResults: { tA: plainThread },
     });
@@ -124,13 +162,30 @@ describe("Inbox", () => {
       expect(
         calls.some(
           (c) =>
-            c.name === "gmail_inbox.open_thread" &&
+            c.name === "gmail_inbox_open_thread" &&
             c.arguments.thread_id === "tA"
         )
       ).toBe(true);
     });
     expect(await screen.findByTestId("msg-m1")).toBeInTheDocument();
     expect(screen.getByText(/Hello world plain body/)).toBeInTheDocument();
+  });
+
+  it("renders the thread reader from a result buffered before mount (no inbox fallback)", async () => {
+    const { app, calls } = makeMcpApp({ threadResults: { tA: plainThread } });
+    const buffer = bufferToolResults(app);
+    // Host delivers the thread result BEFORE <Inbox> mounts (the race).
+    app.ontoolresult?.({ structuredContent: plainThread });
+    render(<Inbox mcpApp={app} resultBuffer={buffer} />);
+    // The buffered result is drained on mount -> reader renders the thread, not
+    // the curated inbox.
+    expect(await screen.findByTestId("msg-m1")).toBeInTheDocument();
+    expect(screen.getByText(/Hello world plain body/)).toBeInTheDocument();
+    // The 800ms curated-inbox fallback must NOT fire, since the result arrived.
+    await new Promise((resolve) => setTimeout(resolve, 900));
+    expect(
+      calls.some((c) => c.name === "gmail_inbox_refresh")
+    ).toBe(false);
   });
 
   it("renders HTML body when no plaintext is provided", async () => {
@@ -171,7 +226,7 @@ describe("Inbox", () => {
     fireEvent.click(markBtn);
     await waitFor(() => {
       expect(
-        calls.some((c) => c.name === "gmail_inbox.mark_read")
+        calls.some((c) => c.name === "gmail_inbox_mark_read")
       ).toBe(true);
     });
     await waitFor(() => {
@@ -193,11 +248,11 @@ describe("Inbox", () => {
     await waitFor(() => {
       expect(screen.queryByTestId("row-tA")).not.toBeInTheDocument();
     });
-    expect(calls.some((c) => c.name === "gmail_inbox.archive")).toBe(true);
+    expect(calls.some((c) => c.name === "gmail_inbox_archive")).toBe(true);
     expect(screen.getByText(/select a thread/i)).toBeInTheDocument();
   });
 
-  it("reply triggers gmail_inbox.reply and shows a transient status", async () => {
+  it("reply triggers gmail_inbox_reply and shows a transient status", async () => {
     const { app, calls } = makeMcpApp({
       threadResults: { tA: plainThread },
     });
@@ -208,14 +263,14 @@ describe("Inbox", () => {
     const replyBtns = screen.getAllByRole("button", { name: /reply/i });
     fireEvent.click(replyBtns[0]);
     await waitFor(() => {
-      expect(calls.some((c) => c.name === "gmail_inbox.reply")).toBe(true);
+      expect(calls.some((c) => c.name === "gmail_inbox_reply")).toBe(true);
     });
     expect(
       await screen.findByText(/reply draft created/i)
     ).toBeInTheDocument();
   });
 
-  it("mark-done calls gmail_inbox.mark_done and removes the row", async () => {
+  it("mark-done calls gmail_inbox_mark_done and removes the row", async () => {
     const { app, calls } = makeMcpApp({
       threadResults: { tA: plainThread },
     });
@@ -232,7 +287,7 @@ describe("Inbox", () => {
       expect(screen.queryByTestId("row-tA")).not.toBeInTheDocument();
     });
     expect(
-      calls.some((c) => c.name === "gmail_inbox.mark_done")
+      calls.some((c) => c.name === "gmail_inbox_mark_done")
     ).toBe(true);
     expect(screen.getByText(/select a thread/i)).toBeInTheDocument();
   });
@@ -248,7 +303,7 @@ describe("Inbox", () => {
       expect(screen.queryByTestId("row-tA")).not.toBeInTheDocument();
     });
     expect(
-      calls.some((c) => c.name === "gmail_inbox.mark_done" && c.arguments.thread_id === "tA")
+      calls.some((c) => c.name === "gmail_inbox_mark_done" && c.arguments.thread_id === "tA")
     ).toBe(true);
   });
 

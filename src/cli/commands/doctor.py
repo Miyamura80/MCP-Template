@@ -6,9 +6,16 @@ import typer
 from rich.console import Console
 
 from src.cli.state import is_quiet, is_verbose
+from src.utils.cli_help import examples_epilog
 from src.utils.output import render
 
 console = Console(stderr=True)
+
+EPILOG = examples_epilog(
+    "mymcp doctor",
+    "mymcp doctor --fix",
+    "mymcp --format json doctor",
+)
 
 
 def main(
@@ -20,10 +27,10 @@ def main(
     """Run health checks on your project environment."""
     # Lazy by design: this module is imported on every CLI startup; keep
     # model/service imports out of it so `--help` stays fast.
-    from models.doctor import DoctorInput  # noqa: PLC0415
-    from services.doctor_svc import doctor  # noqa: PLC0415
+    from models.doctor import DoctorFixInput, DoctorInput  # noqa: PLC0415
+    from services.doctor_svc import doctor, doctor_fix  # noqa: PLC0415
 
-    result = doctor(DoctorInput(fix=fix))
+    result = doctor_fix(DoctorFixInput()) if fix else doctor(DoctorInput())
 
     if is_quiet():
         status = "FAIL" if result.has_failures else "OK"

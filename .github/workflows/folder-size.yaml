@@ -5,6 +5,8 @@ on:
   pull_request:
     paths:
       - '**.py'
+      - '**.ts'
+      - '**.tsx'
 
 jobs:
   check-folder-sizes:
@@ -12,14 +14,14 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
-        uses: actions/checkout@v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
 
       - name: Check for oversized folders
         run: |
           if [ -n "${{ github.event.pull_request.base.sha }}" ]; then
-            mapfile -t files < <(git diff --name-only --diff-filter=d "${{ github.event.pull_request.base.sha }}...HEAD" -- '*.py')
+            mapfile -t files < <(git diff --name-only --diff-filter=d "${{ github.event.pull_request.base.sha }}...HEAD" -- '*.py' '*.ts' '*.tsx')
             if [ "${#files[@]}" -eq 0 ]; then
               echo "No source files changed."
               exit 0

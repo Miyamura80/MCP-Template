@@ -8,7 +8,7 @@ type validation and structure for the configuration data.
 
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 class ExampleParent(BaseModel):
@@ -121,6 +121,15 @@ class ServerConfig(BaseModel):
     host: str = "0.0.0.0"
     port: int = 8080
     allowed_origins: list[str] = ["http://localhost:3000"]
+    # Streamable-HTTP session mode for the /mcp mount. True (default) keeps
+    # every request self-contained - required for multi-replica / spin-down
+    # deployments - but makes in-band elicitation impossible (the client's
+    # elicitation response POST cannot be correlated back to the transient
+    # session, so ctx.elicit() hangs; empirically verified, same failure mode
+    # as python-sdk issue 678 for sampling). Single-replica deployments may
+    # set False to enable host-native elicitation (e.g. the signing
+    # confirmation dialog) at the cost of in-memory session affinity.
+    mcp_stateless_http: bool = True
 
 
 class IconConfig(BaseModel):
@@ -159,6 +168,31 @@ class BrandingConfig(BaseModel):
     icons: list[IconConfig] = Field(
         default_factory=lambda: [IconConfig(src="https://gmailmcp.com/favicon.svg")]
     )
+
+
+class WebBotAuthConfig(BaseModel):
+    """Web Bot Auth signing-key directory configuration.
+
+    Drives ``/.well-known/http-message-signatures-directory``
+    (draft-meunier-http-message-signatures-directory), which publishes this
+    agent's Ed25519 public signing key(s) as a JWK Set so origins can verify
+    HTTP Message Signatures it sends. The private key is supplied out of band
+    via the ``WEB_BOT_AUTH_PRIVATE_KEY`` secret (a base64url-encoded 32-byte
+    Ed25519 seed); when that is unset the route returns 404, cleanly signalling
+    "no signing identity" instead of advertising an empty directory.
+
+    ``key_lifetime_days`` sets the per-key ``exp`` (relative to first publish);
+    ``nbf`` is the publish time.
+    """
+
+    key_lifetime_days: int = Field(default=365, ge=1)
+
+
+class OAuthConfig(BaseModel):
+    """Settings for this server's own OAuth server (``api_server/oauth/``)."""
+
+    # CIMD client ids treated as known from startup (see api_server/oauth/cimd).
+    cimd_known_clients: list[str] = Field(default_factory=list)
 
 
 class RateLimitConfig(BaseModel):
@@ -252,7 +286,194 @@ class AgenticPaymentsConfig(BaseModel):
     acp: AcpProtocolConfig = Field(default_factory=AcpProtocolConfig)
 
 
+class AskConfig(BaseModel):
+    """NLWeb ``/ask`` Q&A endpoint configuration."""
+
+    enabled: bool = False
+    corpus_path: str = "docs/content/docs"
+    docs_base_url: str = "https://docs.gmailmcp.com"
+    top_k: int = 5
+    rate_limit_per_minute: int = 20
+
+
+class LinearFeedbackConfig(BaseModel):
+    """Linear feedback sink settings (the API key is a secret, in ``.env``).
+
+    The sink is on when ``FEEDBACK_LINEAR_API_KEY`` and ``team_id`` are both
+    set. ``label_ids`` and ``project_id`` are applied to issues it creates.
+    """
+
+    team_id: str | None = None
+    label_ids: list[str] = Field(default_factory=list)
+    project_id: str | None = None
+
+
+class FeedbackConfig(BaseModel):
+    """Agent ``feedback`` tool configuration.
+
+    Submissions are always stored in the ``agent_feedback`` table. The Slack
+    sink is enabled by ``FEEDBACK_SLACK_WEBHOOK_URL`` in ``.env``; the Linear
+    sink by ``FEEDBACK_LINEAR_API_KEY`` plus ``linear.team_id``.
+    ``sink_timeout_seconds`` is each sink's total budget per submission.
+    """
+
+    sink_timeout_seconds: float = Field(default=3.0, gt=0)
+    linear: LinearFeedbackConfig = Field(default_factory=LinearFeedbackConfig)
+
+
+class ApprovalsConfig(BaseModel):
+    """Human-in-the-loop approval of ``risk="dangerous"`` tools.
+
+    The mode itself is per user, set on the dashboard; this is deployment-wide
+    plumbing. ``approve_url_template`` points browser-mode approvals at a page:
+    ``{base}`` is this server's public origin and ``{id}`` the approval id.
+    Point it at your own dashboard to replace the built-in pages.
+    """
+
+    agent_expiry_seconds: int = Field(default=600, gt=0)
+    elicitation_expiry_seconds: int = Field(default=600, gt=0)
+    browser_expiry_seconds: int = Field(default=86400, gt=0)
+    approve_url_template: str = "{base}/dashboard/approvals/{id}"
+    dashboard_session_seconds: int = Field(default=28800, gt=0)
+
+
+class EventsConfig(BaseModel):
+    """MCP Events (``io.modelcontextprotocol/events``): poll and webhook delivery.
+
+    ``retention_days`` bounds how far back a poll cursor can replay; older
+    cursors come back ``truncated``. Webhook subscriptions last ``ttlMs`` as
+    requested, capped at ``max_subscription_ttl_seconds``; clients refresh by
+    subscribing again.
+    """
+
+    retention_days: int = Field(default=7, gt=0)
+    poll_interval_ms: int = Field(default=5000, ge=1000)
+    max_poll_events: int = Field(default=100, gt=0)
+    default_subscription_ttl_seconds: int = Field(default=86400, gt=0)
+    max_subscription_ttl_seconds: int = Field(default=604800, gt=0)
+    verification_cache_seconds: int = Field(default=86400, ge=0)
+    max_subscriptions_per_user: int = Field(default=50, gt=0)
+    # events/stream (push): how often an open stream checks for new events,
+    # the heartbeat when the client asks for none, and how long one stream may
+    # stay open before the server ends it (the client reconnects with its
+    # cursor, so a long-lived request never pins one replica forever).
+    stream_check_ms: int = Field(default=1000, ge=10)
+    stream_heartbeat_ms: int = Field(default=30000, gt=0)
+    # A client's heartbeatMs is clamped into these bounds (spec: the server
+    # honors it within its own bounds). The max stays under common load
+    # balancer idle timeouts (60s and up), so an idle stream isn't cut.
+    stream_heartbeat_min_ms: int = Field(default=1000, gt=0)
+    stream_heartbeat_max_ms: int = Field(default=55000, gt=0)
+    stream_max_seconds: float = Field(default=300, gt=0)
+    max_streams_per_user: int = Field(default=5, gt=0)
+
+
 class FeaturesConfig(BaseModel):
     """Feature flags configuration."""
 
     model_config = {"extra": "allow"}  # Allow arbitrary flags
+
+
+class GmailConfig(BaseModel):
+    """Gmail integration configuration."""
+
+    # Ceiling (in decoded bytes) on a single attachment fetched via
+    # ``gmail_get_attachment``. That tool returns the file's base64 straight
+    # into the model's context, so an unbounded fetch of a large file re-creates
+    # the very context-bloat the lean thread payload was designed to avoid.
+    # Deliberately set absurdly high for now (~1 TiB = effectively unbounded) so
+    # nothing is rejected until we pick a real limit; tighten this later.
+    max_attachment_bytes: int = Field(
+        default=1_099_511_627_776,
+        ge=0,
+        description=(
+            "Max decoded size (bytes) of a single attachment returned by "
+            "gmail_get_attachment before it is rejected. Effectively unbounded "
+            "by default; lower it to protect the model's context window."
+        ),
+    )
+
+
+class PdfSigningConfig(BaseModel):
+    """Server-held sealing certificate for user-gated PDF signing.
+
+    The seal is a platform certificate (DocuSign-style), not a per-user
+    identity. In production point both paths at a real key pair; when unset in
+    dev, a self-signed certificate is generated once and cached under
+    ``dev_cert_dir``.
+    """
+
+    cert_path: str | None = Field(
+        default=None, description="PEM certificate used for the PAdES seal."
+    )
+    key_path: str | None = Field(
+        default=None, description="PEM private key matching cert_path."
+    )
+    dev_cert_dir: str = Field(
+        default=".pdf_signing",
+        description=(
+            "Directory (relative to repo root) where the auto-generated dev "
+            "self-signed certificate is cached when cert_path is unset."
+        ),
+    )
+
+    @model_validator(mode="after")
+    def _cert_pair_complete(self) -> "PdfSigningConfig":
+        # A partial pair would silently fall back to the untrusted dev cert -
+        # a production deployment must find out at startup, not in a signed
+        # document's validation report.
+        if bool(self.cert_path) != bool(self.key_path):
+            raise ValueError(
+                "pdf_forms.signing: cert_path and key_path must be set "
+                "together (or both left null for the dev self-signed cert)."
+            )
+        return self
+
+
+class PdfFontsConfig(BaseModel):
+    """Unicode fonts for PDF overlay text and the signature stamp."""
+
+    extra_font_paths: list[str] = Field(
+        default_factory=list,
+        description=(
+            "TTF/OTF files tried, in order, after the bundled Noto subsets "
+            "for characters they lack (e.g. a full Noto Sans CJK or Hebrew "
+            "face). Relative paths resolve against the repo root."
+        ),
+    )
+
+
+class PdfFormsConfig(BaseModel):
+    """PDF form-filling and signing configuration (loaded from pdf_forms.yaml)."""
+
+    max_document_bytes: int = Field(
+        default=20 * 1024 * 1024,
+        ge=0,
+        description="Max size (decoded bytes) of a PDF accepted into a doc session.",
+    )
+    text_layout_max_lines: int = Field(
+        default=400,
+        ge=0,
+        description=(
+            "Cap on extracted text-layout lines returned by pdf_open for flat "
+            "PDFs, keeping tool responses bounded."
+        ),
+    )
+    render_dpi: int = Field(
+        default=110,
+        ge=18,
+        le=300,
+        description="Rasterization DPI for render_pages page images.",
+    )
+    render_max_pages: int = Field(
+        default=4,
+        ge=1,
+        description="Max pages a single render_pages request may rasterize.",
+    )
+    session_ttl_hours: int = Field(
+        default=72,
+        ge=1,
+        description="Age after which unexported document sessions may be swept.",
+    )
+    signing: PdfSigningConfig = Field(default_factory=PdfSigningConfig)
+    fonts: PdfFontsConfig = Field(default_factory=PdfFontsConfig)

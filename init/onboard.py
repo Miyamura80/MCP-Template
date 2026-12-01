@@ -725,7 +725,6 @@ def _pruned_path_groups(config: OnboardingConfig) -> dict[str, list[str]]:
             [
                 "docs",
                 ".github/workflows/docs-lint.yaml",
-                ".github/workflows/jules-find-outdated-docs.yml",
                 ".github/workflows/jules-sync-translations.yml",
             ],
         ),
@@ -1290,8 +1289,12 @@ def _replace_in_files(replacements: list[tuple[str, str]]) -> list[str]:
     return changed
 
 
-#: Template values that get replaced during onboarding rename
+#: Template values that get replaced during onboarding rename. The current
+#: distribution name comes first: it is ``[project].name`` in pyproject.toml and
+#: the single-line ``DIST_NAME`` constant in ``src/utils/package_info.py``.
+_TEMPLATE_DIST_NAME = "mcp-template"
 _TEMPLATE_PACKAGE_NAME = "miyamura80-cli-template"
+_TEMPLATE_NAMES = (_TEMPLATE_DIST_NAME, _TEMPLATE_PACKAGE_NAME, "python-template")
 _TEMPLATE_OWNER = "Miyamura80"
 _TEMPLATE_REPO_NAMES = ["MCP-Template", "CLI-Template"]
 
@@ -1307,6 +1310,9 @@ def _build_rename_replacements(
 
     # Package name (PyPI) - broader match first to avoid double-substitution
     pairs.append((_TEMPLATE_PACKAGE_NAME, name))
+    # str.replace never rescans its output, so a new name containing the old
+    # one is safe here; only a *later* pair could match it again.
+    pairs.append((_TEMPLATE_DIST_NAME, name))
     if "python-template" not in name:
         pairs.append(("python-template", name))
 
@@ -1365,7 +1371,7 @@ def _prompt_github_info() -> tuple[str, str]:
 def rename() -> None:
     """Step 2: Rename the project and update metadata."""
     current_name = _read_pyproject_name()
-    if current_name not in ("python-template", _TEMPLATE_PACKAGE_NAME):
+    if current_name not in _TEMPLATE_NAMES:
         rprint(
             f"[blue]ℹ Project already renamed to '{current_name}'. Skipping rename step.[/blue]"
         )
@@ -1478,7 +1484,12 @@ def _replace_cli_name(old_name: str, new_name: str) -> list[str]:
         ),
         (
             PROJECT_ROOT / "mcp_server" / "server.py",
-            [(f'FastMCP("{old_name}")', f'FastMCP("{new_name}")')],
+            [
+                (
+                    f'_TemplateMCPServer(\n    "{old_name}",',
+                    f'_TemplateMCPServer(\n    "{new_name}",',
+                )
+            ],
         ),
         (
             PROJECT_ROOT / "Makefile",
@@ -2088,10 +2099,6 @@ _JULES_WORKFLOWS: list[tuple[str, str]] = [
     (
         "jules-prune-unnecessary-code.yml",
         "Dead code cleanup (Wednesdays 2pm UTC)",
-    ),
-    (
-        "jules-find-outdated-docs.yml",
-        "Documentation drift check (Wednesdays 4pm UTC)",
     ),
 ]
 

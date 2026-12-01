@@ -8,8 +8,15 @@ from mcp_server.enhancers.gmail_inbox import (
     APP_URI,
     gmail_curate_inbox_enhanced,
     gmail_get_thread_enhanced,
+    inbox_get_curation_enhanced,
 )
 from mcp_server.server import build_mcp_server
+from models.curation import (
+    CoverageSummary,
+    CurationRecord,
+    GetCurationInput,
+    GetCurationResult,
+)
 from models.gmail import (
     GmailCuratedThread,
     GmailCurateInboxInput,
@@ -87,6 +94,39 @@ class TestGmailInboxEnhancer(TestTemplate):
         assert result.threads[0].thread_id == "tA"
 
 
+def _fake_curation(_input: GetCurationInput) -> GetCurationResult:
+    return GetCurationResult(
+        records=[CurationRecord(thread_id="tA", summary="Investor deck due")],
+        coverage=CoverageSummary(curated=1, stale=0, uncurated=2),
+    )
+
+
+class TestInboxGetCurationEnhancer(TestTemplate):
+    def test_attaches_app_when_capabilities_allow(self, monkeypatch):
+        monkeypatch.delenv("MCP_DISABLE_APPS", raising=False)
+        tool: EnhancedTool[GetCurationInput, GetCurationResult] = EnhancedTool(
+            ctx=_make_ctx(),
+            input=GetCurationInput(user_id="alice"),
+            service_fn=_fake_curation,
+        )
+        result = asyncio.run(inbox_get_curation_enhanced(tool))
+        assert isinstance(result, GetCurationResult)
+        assert result.coverage.uncurated == 2
+        meta = tool.app_meta()
+        assert meta is not None
+        assert meta["ui"]["resourceUri"] == APP_URI
+
+    def test_disabled_via_env_skips_app(self, monkeypatch):
+        monkeypatch.setenv("MCP_DISABLE_APPS", "1")
+        tool: EnhancedTool[GetCurationInput, GetCurationResult] = EnhancedTool(
+            ctx=_make_ctx(),
+            input=GetCurationInput(user_id="alice"),
+            service_fn=_fake_curation,
+        )
+        asyncio.run(inbox_get_curation_enhanced(tool))
+        assert tool.app_meta() is None
+
+
 def _fake_thread(_input: GmailGetThreadInput) -> GmailThread:
     return GmailThread(
         thread_id="t1",
@@ -134,11 +174,11 @@ class TestGmailInboxAppTools(TestTemplate):
     """The five app-only tools are registered and tagged with visibility=['app']."""
 
     EXPECTED = [
-        "gmail_inbox.refresh",
-        "gmail_inbox.open_thread",
-        "gmail_inbox.mark_read",
-        "gmail_inbox.archive",
-        "gmail_inbox.reply",
+        "gmail_inbox_refresh",
+        "gmail_inbox_open_thread",
+        "gmail_inbox_mark_read",
+        "gmail_inbox_archive",
+        "gmail_inbox_reply",
     ]
 
     def test_all_five_tools_registered(self):
@@ -150,8 +190,8 @@ class TestGmailInboxAppTools(TestTemplate):
         m = build_mcp_server()
         for name in self.EXPECTED:
             tool = m._tool_manager._tools[name]
-            # FastMCP stores meta either under ``annotations``, ``meta`` or
-            # the FastMCPTool's own ``__dict__``; the canonical location for
+            # MCPServer stores meta either under ``annotations``, ``meta`` or
+            # the SDK Tool's own ``__dict__``; the canonical location for
             # custom keys is ``_meta`` on the underlying MCP Tool. Reach in
             # via the public ``to_mcp_tool`` style or fallback to dict.
             meta = getattr(tool, "meta", None) or tool.__dict__.get("meta")

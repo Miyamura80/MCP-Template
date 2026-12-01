@@ -13,6 +13,13 @@ PYTHON=uv run
 TEST=uv run python -m pytest
 PROJECT_ROOT=.
 
+# Minimum uv version required by this repo. `[tool.uv]` in pyproject.toml uses a
+# relative `exclude-newer` duration that only uv >= 0.9.17 can parse; an older uv
+# silently discards the whole table (guard included) and rewrites uv.lock. See #196.
+# Raised to 0.13.5, which rejects chains containing the compromised eMudhra
+# intermediate keys (0.13.4 only dropped the root, GHSA-hq85-5cpj-mr62).
+MIN_UV_VERSION=0.13.5
+
 .DEFAULT_GOAL := help
 
 ########################################################
@@ -64,8 +71,17 @@ check_uv:
 	@if ! command -v uv > /dev/null 2>&1; then \
 		echo "$(RED)uv is not installed. Please install uv before proceeding.$(RESET)"; \
 		exit 1; \
-	else \
-		uv --version; \
+	fi
+	@uv --version
+	@UV_VERSION=$$(uv --version | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n1); \
+	if [ -z "$$UV_VERSION" ]; then \
+		echo "$(RED)Could not determine uv version from 'uv --version'.$(RESET)"; \
+		exit 1; \
+	fi; \
+	if [ "$$(printf '%s\n' "$(MIN_UV_VERSION)" "$$UV_VERSION" | sort -V | head -n1)" != "$(MIN_UV_VERSION)" ]; then \
+		echo "$(RED)uv $$UV_VERSION is too old - this repo needs uv >= $(MIN_UV_VERSION) (relative exclude-newer in [tool.uv]; eMudhra CA root-store fix, GHSA-hq85-5cpj-mr62).$(RESET)"; \
+		echo "$(RED)Fix: run .claude/hooks/session-start.sh, or 'uv tool install --force uv>=$(MIN_UV_VERSION)'.$(RESET)"; \
+		exit 1; \
 	fi
 
 check_jq:
@@ -113,7 +129,7 @@ docs: ## Run docs with bun
 
 api: check_uv ## Run authenticated API server
 	@echo "$(GREEN)🌐 Starting API server...$(RESET)"
-	@$(PYTHON) mycli-api
+	@$(PYTHON) mymcp-serve
 
 mcp: check_uv ## Run MCP server locally (stdio)
 	@$(PYTHON) mymcp-mcp
@@ -137,21 +153,50 @@ dev_host: ## Run upstream @modelcontextprotocol/ext-apps basic-host for manual s
 	@if [ ! -d /tmp/ext-apps ]; then git clone --depth 1 https://github.com/modelcontextprotocol/ext-apps.git /tmp/ext-apps; fi
 	@cd /tmp/ext-apps/examples/basic-host && bun install --silent && bun start
 
+.PHONY: preview_app preview_smoke
+APP ?= gmail_inbox
+preview_app: ## Build a standalone fixture-driven preview of an MCP App (APP=gmail_inbox)
+	@command -v bun >/dev/null 2>&1 || { echo "$(RED)bun is not installed. Install from https://bun.sh$(RESET)"; exit 1; }
+	@echo "$(YELLOW)🖼  Building $(APP) fixture preview...$(RESET)"
+	@cd mcp_server/dev_preview && bun install --silent && APP=$(APP) bun run build.mjs
+
+preview_smoke: ## Headless Playwright check that an MCP App renders from fixtures (APP=gmail_inbox)
+	@command -v bun >/dev/null 2>&1 || { echo "$(RED)bun is not installed. Install from https://bun.sh$(RESET)"; exit 1; }
+	@echo "$(YELLOW)🧪 Smoke-testing $(APP) fixture preview...$(RESET)"
+	@cd mcp_server/dev_preview && bun install --silent && APP=$(APP) bun run smoke.mjs
+
 mcp_conformance: check_uv ## Run MCPJam apps + protocol conformance against the local /mcp server (requires node)
 	@command -v npx >/dev/null 2>&1 || { echo "$(RED)npx (Node.js) is not installed. Install from https://nodejs.org$(RESET)"; exit 1; }
 	@echo "$(YELLOW)🔌 Running MCPJam conformance...$(RESET)"
 	@uv run python scripts/mcp_conformance.py
 	@echo "$(GREEN)✅ MCP conformance passed.$(RESET)"
 
-ralph: check_jq ## Run Ralph agent loop
-	@echo "$(RED)⚠️  WARNING: Ralph is an autonomous agent that can modify your codebase.$(RESET)"
-	@echo "$(RED)⚠️  It is HIGHLY RECOMMENDED to run Ralph in a sandboxed environment.$(RESET)"
-	@printf "$(YELLOW)Are you sure you want to continue? [y/N] $(RESET)" && read ans && [ "$$ans" = "y" ] || (echo "$(RED)Aborted.$(RESET)"; exit 1)
-	@echo "$(GREEN)🤖 Starting Ralph Agent...$(RESET)"
-	@chmod +x scripts/ralph.sh
-	@./scripts/ralph.sh $(ARGS)
-	@echo "$(GREEN)✅ Ralph Agent finished.$(RESET)"
+GOOSE_E2E := .agents/skills/goose-gui-e2e/scripts
+test_apps_e2e: ## L4 MCP-App e2e: drive the real Goose desktop GUI as an MCP client (needs one-time setup; NOT in make ci)
+	@test -x "$$HOME/goose-e2e/goose_src/target/debug/goose" || { \
+		echo "$(YELLOW)⚠️  Goose not built yet. Run once: bash $(GOOSE_E2E)/setup.sh$(RESET)"; \
+		echo "$(YELLOW)   (needs registry.npmmirror.com on the network allowlist; ~6-8 min)$(RESET)"; exit 1; }
+	@echo "$(YELLOW)🪿 Running Goose-GUI MCP-App e2e (real Electron host)...$(RESET)"
+	@bash $(GOOSE_E2E)/up.sh
+	@bash $(GOOSE_E2E)/run_all.sh
+	@echo "$(GREEN)✅ MCP-App e2e passed.$(RESET)"
 
+gen_tool_surface: check_uv ## Snapshot the @service registry to the landing-page tool-surface JSON
+	@echo "$(YELLOW)🛠  Exporting tool surface...$(RESET)"
+	@uv run python scripts/export_tool_surface.py
+	@echo "$(GREEN)✅ Tool surface exported.$(RESET)"
+
+.PHONY: pdf_fonts_cjk
+pdf_fonts_cjk: check_uv ## Download + build the opt-in Chinese/Korean PDF stamp fonts (gitignored)
+	@echo "$(YELLOW)🔤 Building opt-in CJK PDF fonts...$(RESET)"
+	@uv run scripts/build_pdf_fonts.py --cjk
+	@echo "$(GREEN)✅ Fonts written to services/pdf_fonts/optional/ (picked up automatically).$(RESET)"
+
+.PHONY: gen_tool_docs
+gen_tool_docs: check_uv ## Render the docs site's tool reference from the @service registry
+	@echo "$(YELLOW)🛠  Generating tool reference docs...$(RESET)"
+	@uv run python scripts/gen_tool_docs.py
+	@echo "$(GREEN)✅ Tool reference generated.$(RESET)"
 
 ########################################################
 # Run Tests
@@ -264,14 +309,25 @@ ty: install_tools ## Run type checker
 	@uv run ty check
 	@echo "$(GREEN)✅Typer completed.$(RESET)"
 
-docs_lint: ## Lint docs links
+.PHONY: docs_install
+docs_install: ## Install the docs site's bun dependencies (shared by docs_lint/docs_test)
+	@cd docs && bun install --frozen-lockfile
+
+.PHONY: docs_lint
+docs_lint: docs_install ## Lint docs links
 	@echo "$(YELLOW)🔍Linting docs links...$(RESET)"
-	@cd docs && bun install --frozen-lockfile && bun run lint:links
+	@cd docs && bun run lint:links
 	@echo "$(GREEN)✅Docs linting completed.$(RESET)"
+
+.PHONY: docs_test
+docs_test: docs_install ## Run the docs site's vitest suite
+	@echo "$(YELLOW)🧪Running docs tests...$(RESET)"
+	@cd docs && bun run test
+	@echo "$(GREEN)✅Docs tests completed.$(RESET)"
 
 lint_links: ## Lint all markdown links using pytest-check-links
 	@echo "$(YELLOW)🔍Linting all markdown links with pytest-check-links...$(RESET)"
-	@uv run python scripts/lint_links.py
+	@uv run --no-project --with "pytest<9.1" --with "pytest-check-links" python scripts/lint_links.py
 	@echo "$(GREEN)✅Link linting completed.$(RESET)"
 
 agents_validate: ## Validate AGENTS.md content
@@ -284,22 +340,52 @@ check_deps: install_tools ## Check for unused dependencies
 	@uv run deptry .
 	@echo "$(GREEN)✅Dependency check completed.$(RESET)"
 
-file_len_check: check_uv ## Check Python files don't exceed max line count
+file_len_check: check_uv ## Check source files (.py/.ts/.tsx) don't exceed max line count
 	@echo "$(YELLOW)🔍Checking file lengths...$(RESET)"
 	@uv run python scripts/check_file_length.py
 	@echo "$(GREEN)✅File length check completed.$(RESET)"
+
+.PHONY: lint_immutable_refs
+lint_immutable_refs: ## Fail if a Dockerfile or GitHub Actions file uses a mutable image tag or action ref
+	@echo "$(YELLOW)🔍Checking for mutable image/action references...$(RESET)"
+	@python3 scripts/check_immutable_refs.py
+	@echo "$(GREEN)✅All non-exempt references are pinned$(RESET)"
+
+api_key_header_check: check_uv ## Fail if docs send the API key as Authorization: Bearer instead of X-API-KEY
+	@echo "$(YELLOW)🔍Checking API-key header examples...$(RESET)"
+	@uv run python scripts/check_api_key_header_examples.py
+	@echo "$(GREEN)✅API-key header check completed.$(RESET)"
 
 blind_except_check: check_uv ## Check every `# noqa: BLE001` has a justification comment
 	@echo "$(YELLOW)🔍Checking blind-except justifications...$(RESET)"
 	@uv run python scripts/check_blind_except_justification.py
 	@echo "$(GREEN)✅Blind-except justification check completed.$(RESET)"
 
-ci: ruff vulture import_lint ty docs_lint check_deps file_len_check blind_except_check ## Run all CI checks (ruff, vulture, import_lint, ty, docs_lint, check_deps, file_len_check, blind_except_check)
+.PHONY: gen_readme_diagrams readme_diagrams_check
+gen_readme_diagrams: check_uv ## Regenerate the README's SVG diagrams in media/
+	@uv run python scripts/gen_readme_diagrams.py
+
+readme_diagrams_check: check_uv ## Fail if media/*.svg has drifted from scripts/gen_readme_diagrams.py
+	@echo "$(YELLOW)🔍Checking README diagrams...$(RESET)"
+	@uv run python scripts/gen_readme_diagrams.py --check
+	@echo "$(GREEN)✅README diagrams check completed.$(RESET)"
+
+.PHONY: tool_surface_docs_check
+tool_surface_docs_check: check_uv ## Fail if the docs' tool reference has drifted from the @service registry
+	@echo "$(YELLOW)🔍Checking tool surface docs...$(RESET)"
+	@uv run python scripts/gen_tool_docs.py --check
+	@echo "$(GREEN)✅Tool surface docs check completed.$(RESET)"
+
+ci: ruff vulture import_lint ty docs_lint docs_test check_deps file_len_check blind_except_check api_key_header_check tool_surface_docs_check readme_diagrams_check lint_immutable_refs ## Run all CI checks (ruff, vulture, import_lint, ty, docs_lint, docs_test, check_deps, file_len_check, blind_except_check, api_key_header_check, tool_surface_docs_check, readme_diagrams_check, lint_immutable_refs)
 	@echo "$(GREEN)✅CI checks completed.$(RESET)"
 
 .PHONY: sync-agent-config
 sync-agent-config: check_uv ## Sync Claude <-> Codex skills & subagents (regenerates symlinks and .codex/agents/*.toml)
 	@uv run scripts/sync_agent_config.py
+
+.PHONY: sync-skills
+sync-skills: check_uv ## Mirror skills/ into landing-page/.well-known and refresh index.json digests
+	@uv run scripts/sync_skills.py
 
 ########################################################
 # Database

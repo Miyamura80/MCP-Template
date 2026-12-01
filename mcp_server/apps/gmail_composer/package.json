@@ -7,11 +7,12 @@
     "dev": "vite",
     "build": "vite build",
     "preview": "vite preview",
-    "test": "vitest run",
-    "test:watch": "vitest"
+    "test": "bun run typecheck && vitest run",
+    "test:watch": "vitest",
+    "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "dompurify": "^3.4.8",
+    "dompurify": "^3.4.17",
     "react": "^19.0.0",
     "react-dom": "^19.0.0"
   },
@@ -28,5 +29,8 @@
     "vite": "^6.0.5",
     "vite-plugin-singlefile": "^2.1.0",
     "vitest": "^3.0.0"
+  },
+  "overrides": {
+    "hono": "4.13.16"
   }
 }
