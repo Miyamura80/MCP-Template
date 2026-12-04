@@ -1,0 +1,275 @@
+---
+name: chatgpt-app-e2e
+description: Drive the real ChatGPT desktop app (Linux) as an MCP client, on GPT Luna via OpenRouter with no ChatGPT login, to end-to-end test this template's MCP Apps - asserting the ui:// iframe renders and round-trips in a real host.
+---
+
+# ChatGPT-app end-to-end testing of the MCP Apps
+
+Stands up the **official ChatGPT desktop app** (Linux .deb), whose built-in Codex
+agent runs on **GPT Luna through OpenRouter** (`OPENROUTER_API_KEY`, no ChatGPT
+login), with **this template's `/mcp` mount** wired in as a streamable-HTTP MCP server.
+A short, human prompt is typed into the real GUI; Playwright drives it over CDP and
+decides PASS/FAIL from two records the model cannot fake: the **rendered iframe
+DOM** and the **tool calls in the Codex session rollout** the turn wrote.
+
+This closes the L4 "rendered iframe in a real host" gap from issue #37 - the layer
+`tests/test_mcp_e2e.py` (wire) and the per-app vitest (component) deliberately
+don't cover. It's ported from Edison-Watch's `chatgpt-app-e2e` harness, which
+replaced its Goose-GUI one; this template's tier followed.
+
+```
+  scenario JSON ──short human prompt──► ChatGPT app (Codex agent, Linux .deb)
+                                              │ GPT Luna via openrouter.ai (no login)
+                                              ▼
+                                       template /mcp   ──► enhancer attaches ui://mymcp/…
+                                              │
+  Playwright over CDP: types, finds the       ▼
+  app iframe, drives `interact`,       sandboxed iframe (Settings / Inbox / Signer app)
+  waits for Codex's `task_complete`           │
+              assert: iframe DOM (pw_result) + tool calls ($CODEX_HOME/sessions/**.jsonl)
+```
+
+## Quickstart
+
+```bash
+cd .agents/skills/chatgpt-app-e2e/scripts   # or the symlink under .claude/skills/
+export E2E_HOME="$HOME/chatgpt-e2e"         # working dir (default; override freely)
+export OPENROUTER_API_KEY=...               # in the cloud env, the proxy can inject it
+
+bash setup.sh                     # ONE TIME: download + extract the ChatGPT .deb (~500 MB; CHATGPT_INSTALL=apt for system-wide)
+bash up.sh                        # seed e2e DB + API key; start the template server; write the app's Codex config
+bash run_test.sh settings_render  # drive the GUI + assert -> PASS/FAIL, screenshot in $E2E_HOME
+bash run_all.sh                   # run every scenario, print a summary
+bash down.sh                      # stop test services  (down.sh --reset also drops the e2e DB + key)
+```
+
+`make test_apps_e2e` runs `up.sh && run_all.sh`. Each `run_test.sh` writes a
+screenshot of the real app (with the MCP App rendered) to
+`$E2E_HOME/shot_<scenario>.png`. Set `E2E_VIDEO=1` to also record each drive as
+`$E2E_HOME/video_<scenario>.mp4`: ffmpeg `x11grab` captures the Xvfb display
+(Playwright attached over CDP can't use `recordVideo`), and the driver lingers
+~2.5s on each milestone so the video is watchable.
+
+## Where this runs in the suite
+
+Heavy tier - **not** in `make ci` (which stays Node/Electron-free):
+
+- **Local / make:** `make test_apps_e2e` (after the one-time `setup.sh`).
+- **Full pytest suite:** `tests/test_apps_e2e.py` is a collectable member, **skipped
+  by default**; opt in with `RUN_APPS_E2E=1` (e.g. `RUN_APPS_E2E=1 uv run pytest
+  tests/test_apps_e2e.py --no-cov`). It shells out to `up.sh` + `run_all.sh`.
+  (`--no-cov` keeps a single-file run from tripping `pytest.ini`'s coverage gate.)
+- **CI:** `.github/workflows/apps_e2e.yaml` - `workflow_dispatch` + weekly cron. It
+  installs the app via `setup.sh` and runs the guarded pytest entry, with the
+  `OPENROUTER_API_KEY` repository secret.
+
+## Preconditions
+
+- Network: `persistent.oaistatic.com` (the .deb) and `openrouter.ai` (the model)
+  reachable; `setup.sh` preflights both. Refusals for `chat.openai.com` /
+  `ab.chatgpt.com` in a proxy log are the app's own telemetry and harmless.
+- `OPENROUTER_API_KEY` set (or proxy-injected); `xvfb-run`, `node`, `uv`,
+  Playwright (the repo's, or the cloud image's global install).
+- Install mode (`CHATGPT_INSTALL`, read by every script via `lib.sh`): `extract`
+  (default) unpacks the .deb into `$E2E_HOME/app` with no root, no postinst and no
+  apt repo, and needs the app's runtime libraries already present (`setup.sh`
+  checks with `ldd`; the cloud image has them). `apt` installs system-wide and
+  pulls them in as Depends - CI uses it.
+
+## How the app runs without a login
+
+`configure_chatgpt.sh` (run by `up.sh`) writes `$CODEX_HOME/config.toml` - the app
+and its bundled `codex` share it: an `openrouter` model provider
+(`wire_api = "responses"`), the `mymcp` MCP server at `$MCP_URL` with the
+seeded key in an `X-API-KEY` header and tool approvals off, and a one-model
+`model_catalog_json`. Read the script for the why of each catalog edit; the two
+that bite:
+
+| Without it | What happens |
+|---|---|
+| the catalog | the picker silently swaps in the app's default model |
+| `tool_mode = None` | code mode calls MCP tools through a meta-tool by Codex-internal names, so the tool under test never appears by name |
+
+## How a scenario works
+
+A scenario is JSON in `scripts/scenarios/<name>.json`:
+
+```json
+{
+  "prompt": "open my settings",
+  "plan": [ { "match": "webhook_settings" } ],
+  "app_uri": "ui://mymcp/settings",
+  "expect": {
+    "tool_called": "webhook_settings",
+    "round_trip": true,
+    "app_rendered": true,
+    "dom_contains": ["Settings", "Gmail"]
+  }
+}
+```
+
+- `prompt` - typed verbatim into the app. Keep it short and low-effort, the way a
+  person asks, never a step list - but it must carry anything the tool needs that
+  the model can't discover (a thread id, a doc id, a signature position): the
+  model, not the scenario, chooses the call and its arguments.
+- `plan` - the call the prompt should lead to, with the arguments the fixtures
+  expect. Documentation for whoever edits the scenario; nothing replays it. Pick an
+  **app-returning** tool: `webhook_settings` → `ui://mymcp/settings` renders
+  offline with zero external deps, and `gmail_get_thread` →
+  `ui://mymcp/gmail_inbox` renders offline **because the stack sets
+  `GMAIL_FAKE_BACKEND=1`** (see below).
+- `expect` - checked by `mcp_probe.py`: `tool_called` + `round_trip` (from the
+  session rollout, substring-matched, so `webhook_settings` matches however the
+  build spells the server-qualified name) and `app_rendered` + `dom_contains`
+  (from the rendered iframe).
+- `seed` (optional) - a script in `scripts/` that `run_test.sh` runs before
+  driving, for scenarios needing a fixture row the shared seed doesn't create
+  (the `pdf_sign_*` scenarios use `seed_pdf_doc.py` for the `e2e-nda-doc` PDF).
+- `dom_absent` (optional, in `expect`) - text that must NOT be in the iframe;
+  defaults to `["MCP error"]`, which is how ext-apps shows a failed app → server call.
+
+### Rendering the Gmail apps offline (`GMAIL_FAKE_BACKEND`)
+
+The `gmail_inbox` / `gmail_composer` apps normally need a linked Google account:
+`gmail_get_thread` → `_get_gmail_client()` raises `GmailNotConnectedError`
+(`ConnectRequiredError`) with no token row, so the tool errors **before**
+`send_app` and the iframe never mounts. To render them offline, `up.sh` starts
+the server with `GMAIL_FAKE_BACKEND=1`, which makes `_get_gmail_client` return a
+fixture-serving fake (`services/_gmail_fake_backend.py`) instead of hitting
+Google - no linked account, OAuth, or network. The fixtures are raw-Gmail-API
+shaped, so the *real* service parsing → Pydantic `GmailThread` runs end-to-end;
+only the network boundary is faked. The flag is **hard-refused under
+`DEV_ENV=prod`** (guard in `services.gmail_svc._maybe_fake_gmail_client`), so it
+can never stand in for a real mailbox in production.
+
+**Why the fake also serves the curated inbox:** the `gmail_inbox` app registers
+its `ontoolresult` handler in a mount effect, and if the host delivers the thread
+result *before* that runs, the app misses it and falls back to a curated-inbox
+refresh (`gmail_inbox_refresh` → `gmail_curate_inbox`) after ~800ms. So a
+thread-open renders the **reader** when it wins that race and the **curated list**
+when it loses. The fake serves both paths from the same fixture thread, and
+`gmail_thread_render` asserts on content present in both views, so the scenario is
+deterministic instead of ~30% flaky. `gmail_get_thread`'s round-trip is still
+proven independently via the session rollout regardless of which view renders.
+
+### Optional: a click → `callServerTool` → re-render step
+
+A scenario may add an `interact` block to drive a real control **inside** the app
+iframe after it renders, exercising a **user-initiated** server round-trip (the
+`settings_subscribe` fixture does this - clicks "Add endpoint" → `settings_subscribe`):
+
+```json
+"expect": { "...": "...", "interaction_rendered": true },
+"interact": {
+  "fill":  { "selector": "input[type=url]", "value": "https://webhook.example.com/e2e" },
+  "click": { "text": "Add endpoint" },
+  "expect_dom_contains": ["Signing secret", "webhook.example.com"]
+}
+```
+
+The iframe's `callServerTool` goes **app → host → `/mcp` directly, bypassing the
+model**, so this round-trip need not appear in the session rollout - the re-rendered
+DOM (`expect_dom_contains`, here the returned signing secret) is the only proof,
+and only the server's real response can produce it. For post-interaction DOM that
+plain text can't see, `interact` also accepts `"expect_selectors": ["css", ...]` -
+CSS selectors that must each match at least one element (e.g.
+`img[src^="data:image/png;base64,"]` to prove a fetched image's data URI was
+written into the iframe DOM - presence, not paint). `interaction_rendered: true`
+makes `mcp_probe.py` require it, and `pw_scenario.mjs` fails the drive if the
+post-click DOM never matches. This needs the "Add endpoint" control, which renders
+only when `push_available` is true - `up.sh` sets `GMAIL_PUBSUB_TOPIC` to ungate it
+(no Pub/Sub is ever contacted).
+
+## Why a PASS can't be faked
+
+The model only writes a reply; the verdict is computed by `mcp_probe.py` from two
+records it doesn't control:
+- **the rendered iframe** - `pw_scenario.mjs` locates the app iframe among the
+  real app's frames and asserts its text. The iframe only exists if the server
+  returned the app resource and the host fetched + mounted it - a full round-trip.
+- **the session rollout** - the MCP calls the app's Codex agent actually issued to
+  `/mcp` and the results the server returned, as Codex logged them.
+
+Two gates stop a no-op run from passing on stale data:
+- **Drive must render.** `pw_scenario.mjs` exits non-zero unless the app iframe
+  rendered with the expected DOM; `run_test.sh` checks it (`PIPESTATUS[0]`).
+- **Records must be new.** `run_test.sh` deletes the scenario's old
+  `pw_result_<name>.json` before driving, and `pw_scenario.mjs` snapshots the
+  session files before sending the prompt and records only the one this turn
+  created; `mcp_probe.py` FAILs when there is none.
+
+## A real model can take another path
+
+GPT Luna decides the calls, so a run can fail without a template bug: it may
+search the inbox before opening the thread, ask a clarifying question instead of
+acting, or pass different arguments than `plan` lists. Read the rollout
+(`python3 mcp_probe.py calls <session>`) before filing a failure as a server or
+app bug. If the model keeps missing, put the missing fact in the prompt rather
+than turning the prompt into instructions.
+
+## Does the host render MCP Apps?
+
+The assertions need the app to mount `ui://` resources in an iframe. If a
+scenario fails with `app iframe NOT found`, the frame-tree dump `pw_scenario.mjs`
+prints says whether any child frame appeared at all. No child frames, with the
+tool call present in the rollout, means this app build rendered the result as
+text: a host capability gap, not a template regression.
+
+**Known state (app 26.1123.101703, codex 0.173.0-alpha.4.1, Claude Code cloud
+sandbox): the app does not mount the iframe.** Everything up to it works: the
+model calls the tool, the server returns `_meta.ui`, and the rollout records
+`"mcpAppResourceUri": "ui://mymcp/settings"`. The tool row then shows the
+JSON result. What was checked:
+
+- The app does support MCP Apps: it declares the `io.modelcontextprotocol/ui`
+  extension at `initialize` and forces `features.mcp_app_ui` on every thread.
+- Codex's own `enable_mcp_apps` flag (`codex features list`, "under development")
+  is set by `configure_chatgpt.sh`; it did not change the result on its own.
+- The app hosts app frames on `web-sandbox.oaiusercontent.com` (or a
+  `codex-sandbox:` scheme), and loads its feature gates from Statsig at
+  `ab.chatgpt.com`. The sandbox proxy refuses both, so gates fall back to their
+  defaults. The likeliest cause is one of these two; neither has been tested
+  with the host reachable, so which one (if either) is unconfirmed.
+
+Edison-Watch's harness, which this is ported from, does not assert on rendering
+for the same reason. Until a run renders, the tool-call leg is the part of each
+scenario that this tier proves.
+
+## Sandbox gotchas already handled (do not re-discover)
+
+| Symptom | Cause → handled by |
+|---|---|
+| `apt install ./chatgpt_amd64.deb` "held broken packages" | stale apt lists → `setup.sh` runs `apt-get update` first |
+| Playwright `_electron.launch` times out | this build ignores Playwright's Electron hooks → app started with `--remote-debugging-port`, Playwright `connectOverCDP` |
+| first launch shows "What type of work do you do?" | onboarding → driver clicks Skip until the composer appears |
+| "model picker does not show GPT Luna" though the shot shows it | the label paints after the composer, and the first text match is a hidden copy → driver waits on the first *visible* match |
+| app won't start: missing shared libraries | extract mode skips the .deb's Depends → `setup.sh` checks `ldd`; use `CHATGPT_INSTALL=apt` |
+| needs a display | `xvfb-run` per test; `--no-sandbox --disable-gpu` |
+| model shell call panics "bubblewrap is unavailable" | Codex sandboxes its shell with `bwrap` → `setup.sh` installs `bubblewrap` |
+| every launch after the first: "no CDP endpoint" | single-instance app; a leftover helper holds the profile lock → driver `pkill`s the install dir before and after each drive |
+| `/mcp` 401 | the server entry must send the seeded `X-API-KEY` header (`configure_chatgpt.sh`) |
+| app iframe not found | assert only on an **app-returning** tool; the Settings app renders offline |
+| app shows `MCP error -32602` | hosts rewrite tool names outside `[a-zA-Z0-9_-]` and the app bridge then can't find them; keep tool names underscore-only (`tests/test_mcp_server.py::test_tool_names_are_host_safe`) |
+| a script hangs | all waits are bounded (`curl --retry`, `TURN_TIMEOUT_MS`, `timeout 300`) |
+
+## Files
+
+| File | Role |
+|---|---|
+| `lib.sh` | paths/ports (`E2E_HOME`, `CHATGPT_INSTALL`, `CHATGPT_BIN`, `CODEX_BIN`, `CODEX_HOME`, `CDP_PORT`) + bounded-wait/`setsid` helpers |
+| `setup.sh` | one-time provisioning: download + extract (or apt-install) the official .deb |
+| `seed.py` | create the e2e SQLite schema + one API key; prints the raw key |
+| `up.sh` / `down.sh` | idempotent stack bring-up / teardown |
+| `configure_chatgpt.sh` | `$CODEX_HOME/config.toml` + model catalog (OpenRouter, GPT Luna, the `mymcp` server at `/mcp`) |
+| `pw_scenario.mjs` | the GUI driver (CDP, types the prompt, rendered-iframe DOM assertion, `interact`, `task_complete` wait) |
+| `mcp_probe.py` | assertion oracle - rendered iframe (`pw_result`) + tool calls (session rollout) |
+| `run_test.sh` / `run_all.sh` | drive + assert one / all scenarios (`E2E_VIDEO=1` records) |
+| `scenarios/settings_render.json` | the model opens the Settings app; assert it renders |
+| `scenarios/settings_subscribe.json` | click "Add endpoint" → `settings_subscribe` → assert the re-render |
+| `scenarios/gmail_thread_render.json` | the model opens a thread via `gmail_get_thread`; assert the gmail_inbox reader iframe renders (needs `GMAIL_FAKE_BACKEND`) |
+| `scenarios/gmail_remote_images.json` | remote-image pipeline - assert the blocked-by-default "Show images" banner, click it, assert the `gmail_inbox_fetch_image` round-trip re-renders as "Retry" (fixture URL is `.invalid`, so the SSRF guard rejects it deterministically) |
+| `scenarios/pdf_sign_*.json` | `pdf_request_signature` → the `pdf_signer` app: render, sign ceremony, cancel |
+| `seed_pdf_doc.py` | per-scenario seed for the pdf scenarios (the `seed` key); inserts the `e2e-nda-doc` fixture |
+
+Also outside the skill: `tests/test_apps_e2e.py` (guarded pytest entry) and
+`.github/workflows/apps_e2e.yaml` (opt-in CI).
