@@ -96,7 +96,7 @@ A scenario is JSON in `scripts/scenarios/<name>.json`:
 
 ```json
 {
-  "prompt": "open my settings",
+  "prompt": "open my mymcp settings",
   "plan": [ { "match": "webhook_settings" } ],
   "app_uri": "ui://mymcp/settings",
   "expect": {

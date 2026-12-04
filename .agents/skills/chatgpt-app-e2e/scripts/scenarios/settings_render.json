@@ -1,5 +1,5 @@
 {
-  "prompt": "open my settings",
+  "prompt": "open my mymcp settings",
   "plan": [
     {
       "match": "webhook_settings"
