@@ -162,7 +162,9 @@ try {
   // describes your work?" (no Skip: pick a role, Continue), a "Skip setup?" dialog
   // ("Go to ChatGPT"), "Import work from other AI apps" (Skip). The state persists
   // in CODEX_HOME, so later launches go straight in.
-  const box = win.locator('[contenteditable="true"], textarea').first();
+  // Visible only: the app alternates home layouts ("Work with ChatGPT" vs. "Do
+  // anything" with a project bar), and in the latter the first match is hidden.
+  const box = win.locator('[contenteditable="true"], textarea').filter({ visible: true }).first();
   for (let i = 0; i < 10; i++) {
     if (await box.isVisible().catch(() => false)) break;
     const go = win.getByText("Go to ChatGPT", { exact: true }).first();
