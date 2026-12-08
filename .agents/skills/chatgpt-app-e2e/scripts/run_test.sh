@@ -58,7 +58,7 @@ DRIVE='
   exit $rc'
 
 echo "---- drive the ChatGPT app (Playwright over CDP) ----"
-xvfb-run -a --server-args="-screen 0 ${SCREEN}x24" \
+env E2E_TAG="$E2E_TAG" xvfb-run -a --server-args="-screen 0 ${SCREEN}x24" \
   bash -c "$DRIVE" _ "$scfile" "$shot" "$video" "$record" "$SCREEN" 2>&1 | sed 's/^/  /'
 drive_rc=${PIPESTATUS[0]}  # the drive's status, NOT sed's (a failed drive must fail the test)
 [ -s "$video" ] && echo "video: $video"
