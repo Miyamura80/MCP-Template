@@ -51,9 +51,9 @@ with Session() as s:
         raw_key, _row = create_api_key(
             s, user_id=user_id, name="chatgpt-app-e2e", scopes=["*"]
         )
-    # merge on a fixed id: idempotent across re-seeds of the same DB. The secret is
-    # encrypted for real, as webhook_subscribe stores it, so a delivery attempt
-    # (were one ever fanned out to this row) fails on the network, not on decrypt.
+    # merge on a fixed id: idempotent across re-seeds of the same DB. The secret goes
+    # through require_encryption() as webhook_subscribe's does, with the same
+    # dedicated E2E key up.sh gives the server, so the server can always decrypt it.
     enc = require_encryption()
     s.merge(
         WebhookSubscription(

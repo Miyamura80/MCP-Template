@@ -6,24 +6,7 @@
 set -u
 source "$(dirname "$0")/lib.sh"
 
-# 1) seed the e2e DB + API key (once; key cached in $API_KEY_FILE)
-if [ ! -s "$API_KEY_FILE" ]; then
-  log "seeding e2e DB + API key (uv run python seed.py)"
-  ( cd "$REPO" && DEV_ENV=dev BACKEND_DB_URI="$BACKEND_DB_URI" E2E_USER_ID="$E2E_USER_ID" \
-      uv run python "$SCRIPT_DIR/seed.py" ) | tail -1 > "$API_KEY_FILE" \
-    || { log "FATAL seed"; rm -f "$API_KEY_FILE"; exit 1; }
-  [ -s "$API_KEY_FILE" ] || { log "FATAL: seed produced no key"; exit 1; }
-else
-  # The DB outlives the key cache: re-apply the fixture rows (idempotent) so a
-  # stack seeded by an older harness still has every row the scenarios expect.
-  ( cd "$REPO" && DEV_ENV=dev BACKEND_DB_URI="$BACKEND_DB_URI" E2E_USER_ID="$E2E_USER_ID" \
-      E2E_SEED_FIXTURES_ONLY=1 uv run python "$SCRIPT_DIR/seed.py" ) >/dev/null \
-    || { log "FATAL seed fixtures"; exit 1; }
-fi
-API_KEY="$(cat "$API_KEY_FILE")"; export API_KEY
-log "API key: ${API_KEY:0:12}..."
-
-# 1b) a dedicated Fernet key for the e2e DB, so a developer's .env (possibly unset
+# 0) a dedicated Fernet key for the e2e DB, so a developer's .env (possibly unset
 # or malformed) never decides whether webhook secrets / tokens can be encrypted.
 # (32 random bytes, urlsafe-base64: exactly a Fernet key.)
 E2E_ENC_KEY_FILE="$E2E_HOME/enc_key.txt"
@@ -33,6 +16,23 @@ if [ ! -s "$E2E_ENC_KEY_FILE" ]; then
   [ -s "$E2E_ENC_KEY_FILE" ] || { log "FATAL: empty enc key"; exit 1; }
 fi
 E2E_ENC_KEY="$(cat "$E2E_ENC_KEY_FILE")"
+
+# 1) seed the e2e DB + API key (once; key cached in $API_KEY_FILE)
+if [ ! -s "$API_KEY_FILE" ]; then
+  log "seeding e2e DB + API key (uv run python seed.py)"
+  ( cd "$REPO" && DEV_ENV=dev BACKEND_DB_URI="$BACKEND_DB_URI" E2E_USER_ID="$E2E_USER_ID" \
+      GOOGLE_TOKEN_ENC_KEY="$E2E_ENC_KEY" uv run python "$SCRIPT_DIR/seed.py" ) | tail -1 > "$API_KEY_FILE" \
+    || { log "FATAL seed"; rm -f "$API_KEY_FILE"; exit 1; }
+  [ -s "$API_KEY_FILE" ] || { log "FATAL: seed produced no key"; exit 1; }
+else
+  # The DB outlives the key cache: re-apply the fixture rows (idempotent) so a
+  # stack seeded by an older harness still has every row the scenarios expect.
+  ( cd "$REPO" && DEV_ENV=dev BACKEND_DB_URI="$BACKEND_DB_URI" E2E_USER_ID="$E2E_USER_ID" \
+      GOOGLE_TOKEN_ENC_KEY="$E2E_ENC_KEY" E2E_SEED_FIXTURES_ONLY=1 uv run python "$SCRIPT_DIR/seed.py" ) >/dev/null \
+    || { log "FATAL seed fixtures"; exit 1; }
+fi
+API_KEY="$(cat "$API_KEY_FILE")"; export API_KEY
+log "API key: ${API_KEY:0:12}..."
 
 # 2) template server (FastAPI + FastMCP /mcp mount). SQLite persists on disk.
 # GMAIL_PUBSUB_TOPIC is a real config field (common/global_config.py) - setting it
