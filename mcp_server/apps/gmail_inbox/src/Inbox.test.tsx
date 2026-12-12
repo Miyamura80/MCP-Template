@@ -98,17 +98,17 @@ const htmlThread: Thread = {
 };
 
 describe("Inbox", () => {
-  it("sends only the recipients shown in the composer", async () => {
+  it("sends the fields shown in the composer, including empty values", async () => {
     const { app, calls } = makeMcpApp();
     render(<Inbox mcpApp={app} />);
     act(() => app.ontoolresult?.({
-      structuredContent: { draft_id: "draft-1", to: "recipient@example.com", body: "Hello" },
+      structuredContent: { draft_id: "draft-1", to: "recipient@example.com" },
     }));
 
     fireEvent.click(screen.getByText("Send"));
 
     await waitFor(() => expect(calls.find((call) => call.name === "gmail_composer_send")?.arguments)
-      .toMatchObject({ to: "recipient@example.com", cc: "", bcc: "" }));
+      .toMatchObject({ to: "recipient@example.com", cc: "", bcc: "", subject: "", body: "" }));
   });
 
   it("keeps Bcc when editing a saved draft from its thread", async () => {

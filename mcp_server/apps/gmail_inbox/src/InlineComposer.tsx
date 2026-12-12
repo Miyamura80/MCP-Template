@@ -204,12 +204,12 @@ export function InlineComposer({
     try {
       const args: Record<string, unknown> = {
         draft_id: draft.draft_id,
-        // Send to the addresses shown in the composer, including blank fields.
+        // Send the fields shown in the composer, including blank values.
         to: draft.to ?? "",
         cc: draft.cc ?? "",
         bcc: draft.bcc ?? "",
-        subject: draft.subject,
-        body: draft.body,
+        subject: draft.subject ?? "",
+        body: draft.body ?? "",
       };
       // Same preservation as save_draft: keep existing files when new ones are added.
       const attachmentsArg = buildAttachmentsPayload(
