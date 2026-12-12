@@ -84,6 +84,26 @@ describe("Composer", () => {
     expect(screen.getByText(/alice@example.com/i)).toBeInTheDocument();
   });
 
+  it("does not show the previous conversation when a new draft's thread fetch fails", async () => {
+    const { app, callServerTool } = makeMcpApp();
+    callServerTool
+      .mockResolvedValueOnce({ structuredContent: sampleThread })
+      .mockRejectedValueOnce(new Error("Conversation unavailable"));
+    render(<Composer mcpApp={app} />);
+    const openDraft = (draft: Draft) => act(async () =>
+      app.ontoolresult?.({ structuredContent: draft }),
+    );
+
+    await openDraft(threadDraft);
+    expect(await screen.findByText("First message")).toBeInTheDocument();
+    await openDraft(sampleDraft);
+    expect(screen.queryByText("First message")).toBeNull();
+    await openDraft({ ...threadDraft, draft_id: "reopened" });
+    expect(callServerTool).toHaveBeenCalledTimes(2);
+    expect(screen.getByLabelText("Subject")).toHaveValue(threadDraft.subject);
+    expect(screen.queryByText("First message")).toBeNull();
+  });
+
   it("debounces save_draft on field changes", async () => {
     vi.useFakeTimers();
     try {

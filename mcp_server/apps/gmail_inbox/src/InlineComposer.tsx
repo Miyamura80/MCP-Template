@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useImperativeHandle, useRef, useState } from "react";
+import { useConversation } from "./hooks";
 import { CheckCircle, PaperclipHorizontal, Trash } from "@phosphor-icons/react";
 import type {
   ComposerDraft,
@@ -10,16 +11,16 @@ import type {
   Thread,
 } from "./types";
 import {
-  base64ToBlobUrl,
   buildAttachmentsPayload,
   draftFieldsEqual,
-  extractDraft,
   formatFileSize,
   isPreviewable,
 } from "./helpers";
 import { errMsg, extractStructuredContent } from "../../_shared/toolResult";
+import { draftNeedsHydration, useDraftHydration } from "./useDraftHydration";
 import { ComposerThreadPanel, renderComposerStatus } from "./ComposerThread";
-import { PreviewModal, type PreviewData } from "./AttachmentPreview";
+import { PreviewModal } from "./AttachmentPreview";
+import { useAttachmentPreview } from "./useAttachmentPreview";
 import { attachmentChipStyle } from "./messageStyles";
 import {
   attachmentRemoveBtn,
@@ -45,7 +46,10 @@ import {
   composerTrashBtn,
 } from "./composerStyles";
 
+export type DraftEditor = { receiveDraft: (draft: ComposerDraft) => void };
+
 export function InlineComposer({
+  ref,
   draft,
   thread,
   mcpApp,
@@ -54,6 +58,7 @@ export function InlineComposer({
   onDiscard,
   onSent,
 }: {
+  ref?: React.Ref<DraftEditor>;
   draft: ComposerDraft;
   thread: Thread | null;
   mcpApp: McpAppLike;
@@ -65,8 +70,6 @@ export function InlineComposer({
   const [saveStatus, setSaveStatus] = useState<ComposerSaveStatus>({ kind: "idle" });
   const [showCcBcc, setShowCcBcc] = useState(false);
   const [discardHover, setDiscardHover] = useState(false);
-  const [localThread, setLocalThread] = useState<Thread | null>(thread);
-  const [loadingThread, setLoadingThread] = useState(false);
   const [pendingAgent, setPendingAgent] = useState<ComposerDraft | null>(null);
   const [attachments, setAttachments] = useState<FileAttachment[]>([]);
   const [existingAttachments, setExistingAttachments] = useState<ExistingAttachment[]>(
@@ -79,83 +82,53 @@ export function InlineComposer({
   // omit the `attachments` argument so the backend preserves every existing
   // file; after a change we send the explicit desired set so a removal sticks.
   const attachmentsDirtyRef = useRef(false);
-  const [previewData, setPreviewData] = useState<PreviewData | null>(null);
-  const [previewLoading, setPreviewLoading] = useState(false);
-  const previewBlobRef = useRef<string | null>(null);
-
-  useEffect(() => () => {
-    if (previewBlobRef.current) URL.revokeObjectURL(previewBlobRef.current);
-  }, []);
-
+  const { connectPreviewOwner, previewData, previewLoading, closePreview, previewAttachment } =
+    useAttachmentPreview(mcpApp);
   const localDirtyRef = useRef(false);
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const draftRef = useRef(draft);
-  useEffect(() => { draftRef.current = draft; }, [draft]);
+  const fieldsRef = useRef(draft);
 
-  // Listen for agent-initiated draft updates via ontoolresult
-  useEffect(() => {
-    const prevHandler = mcpApp.ontoolresult;
-    const handler = (raw: unknown) => {
-      const incoming = extractDraft(raw);
-      if (!incoming) {
-        if (prevHandler) prevHandler(raw);
+  const applyDraft = useCallback((next: ComposerDraft) => {
+    if (saveTimerRef.current) {
+      clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    }
+    fieldsRef.current = next;
+    localDirtyRef.current = false;
+    onDraftChange(next);
+  }, [onDraftChange]);
+
+  useImperativeHandle(ref, () => ({
+    receiveDraft(incoming) {
+      if (saveStatus.kind === "sending" || saveStatus.kind === "sent") return;
+      const current = fieldsRef.current;
+      const sameDraft = current.draft_id === incoming.draft_id;
+      if (sameDraft && draftNeedsHydration(incoming)) return;
+      if (localDirtyRef.current) {
+        if (!sameDraft || !draftFieldsEqual(current, incoming)) setPendingAgent(incoming);
         return;
       }
-      const current = draftRef.current;
-      if (localDirtyRef.current && current && !draftFieldsEqual(current, incoming)) {
-        setPendingAgent(incoming);
-        return;
-      }
-      onDraftChange(incoming);
-      localDirtyRef.current = false;
-    };
-    mcpApp.ontoolresult = handler;
-    return () => { if (mcpApp.ontoolresult === handler) mcpApp.ontoolresult = prevHandler; };
-  }, [mcpApp]);
+      setPendingAgent(null);
+      applyDraft(incoming);
+    },
+  }), [applyDraft, fieldsRef, localDirtyRef, saveStatus.kind]);
 
-  // Auto-fetch thread context
-  useEffect(() => {
-    if (localThread || loadingThread) return;
-    const threadId = draft.thread_id;
-    if (!threadId) return;
-    let cancelled = false;
-    setLoadingThread(true);
-    mcpApp.callServerTool({
-      name: "gmail_composer_get_thread",
-      arguments: { thread_id: threadId },
-    }).then((raw) => {
-      if (cancelled) return;
-      const t = extractStructuredContent<Thread>(raw);
-      if (t && Array.isArray(t.messages)) setLocalThread(t);
-    }).catch(() => {}).finally(() => { if (!cancelled) setLoadingThread(false); });
-    return () => { cancelled = true; };
-  }, [draft.thread_id]);
+  const { loadingDraft, hydrationFailed, retryHydration, hydrateDraft } =
+    useDraftHydration(mcpApp, draft, applyDraft);
 
-  // Auto-refresh draft fields if they arrived empty
-  useEffect(() => {
-    if (!draft.draft_id) return;
-    if (draft.to || draft.subject || draft.body) return;
-    let cancelled = false;
-    mcpApp.callServerTool({
-      name: "gmail_composer_refresh",
-      arguments: { draft_id: draft.draft_id },
-    }).then((raw) => {
-      if (cancelled) return;
-      const d = extractStructuredContent<ComposerDraft>(raw);
-      if (d && d.draft_id) onDraftChange({ ...draft, ...d });
-    }).catch(() => {});
-    return () => { cancelled = true; };
-  }, [draft.draft_id]);
+  const { effectiveThread, loadingThread, loadConversation } = useConversation(mcpApp, draft.thread_id, thread);
 
-  // Sync existing attachments when draft updates (e.g. from refresh or agent)
-  useEffect(() => {
-    if (!draft.attachments?.length) return;
-    setExistingAttachments(
-      draft.attachments
-        .filter((a): a is DraftAttachment & { filename: string } => !!a.filename)
-        .map((a) => ({ filename: a.filename, mime_type: a.mime_type, size: a.size, attachment_id: a.attachment_id, message_id: a.message_id })),
-    );
-  }, [draft.attachments]);
+  const [previousAttachments, setPreviousAttachments] = useState(draft.attachments);
+  if (previousAttachments !== draft.attachments) {
+    setPreviousAttachments(draft.attachments);
+    if (draft.attachments) {
+      setExistingAttachments(
+        draft.attachments
+          .filter((a): a is DraftAttachment & { filename: string } => !!a.filename)
+          .map((a) => ({ filename: a.filename, mime_type: a.mime_type, size: a.size, attachment_id: a.attachment_id, message_id: a.message_id })),
+      );
+    }
+  }
 
   const handleFileSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = e.target.files;
@@ -181,60 +154,17 @@ export function InlineComposer({
     setAttachments((prev) => prev.filter((_, i) => i !== index));
   };
 
-  const previewSeqRef = useRef(0);
-
-  const closePreview = () => {
-    previewSeqRef.current++;
-    if (previewBlobRef.current) {
-      URL.revokeObjectURL(previewBlobRef.current);
-      previewBlobRef.current = null;
-    }
-    setPreviewData(null);
-    setPreviewLoading(false);
-  };
-
-  const showPreview = (b64: string, mime: string, filename: string) => {
-    previewSeqRef.current++;
-    if (previewBlobRef.current) URL.revokeObjectURL(previewBlobRef.current);
-    const url = base64ToBlobUrl(b64, mime);
-    previewBlobRef.current = url;
-    setPreviewData({ url, filename, mime_type: mime });
-  };
-
-  const previewNewAttachment = (att: FileAttachment) => {
-    showPreview(att.data_base64, att.mime_type, att.filename);
-  };
-
-  const previewExistingAttachment = async (att: ExistingAttachment) => {
-    if (!att.attachment_id || !att.message_id) return;
-    const seq = ++previewSeqRef.current;
-    setPreviewLoading(true);
-    try {
-      const raw = await mcpApp.callServerTool({
-        name: "gmail_composer_get_attachment",
-        arguments: { message_id: att.message_id, attachment_id: att.attachment_id },
-      });
-      if (seq !== previewSeqRef.current) return;
-      const parsed = extractStructuredContent<{ data_base64?: string }>(raw);
-      const b64 = parsed?.data_base64;
-      if (b64) {
-        showPreview(b64, att.mime_type || "application/octet-stream", att.filename);
-      }
-    } catch { /* preview is best-effort */ }
-    if (seq === previewSeqRef.current) setPreviewLoading(false);
-  };
-
   const persistDraft = async (d: ComposerDraft) => {
     setSaveStatus({ kind: "saving" });
     const snapshot = d;
     try {
       const args: Record<string, unknown> = {
         draft_id: snapshot.draft_id,
-        to: snapshot.to ?? "",
-        cc: snapshot.cc ?? "",
-        bcc: snapshot.bcc ?? "",
-        subject: snapshot.subject ?? "",
-        body: snapshot.body ?? "",
+        to: snapshot.to,
+        cc: snapshot.cc,
+        bcc: snapshot.bcc,
+        subject: snapshot.subject,
+        body: snapshot.body,
       };
       // Preserve existing files (by reference) alongside new uploads; a bare
       // new-uploads list would replace the whole set and drop them.
@@ -248,7 +178,7 @@ export function InlineComposer({
       if (attachmentsArg !== undefined) args.attachments = attachmentsArg;
       await mcpApp.callServerTool({ name: "gmail_composer_save_draft", arguments: args });
       setSaveStatus({ kind: "saved", at: new Date() });
-      const latest = draftRef.current;
+      const latest = fieldsRef.current;
       if (latest && draftFieldsEqual(latest, snapshot)) localDirtyRef.current = false;
     } catch (err) {
       setSaveStatus({ kind: "error", message: errMsg(err) });
@@ -261,7 +191,8 @@ export function InlineComposer({
   };
 
   const updateField = (key: keyof ComposerDraft, value: string) => {
-    const next = { ...draft, [key]: value };
+    const next = { ...fieldsRef.current, [key]: value };
+    fieldsRef.current = next;
     onDraftChange(next);
     localDirtyRef.current = true;
     scheduleAutoSave(next);
@@ -273,6 +204,7 @@ export function InlineComposer({
     try {
       const args: Record<string, unknown> = {
         draft_id: draft.draft_id,
+        // Send the fields shown in the composer, including blank values.
         to: draft.to ?? "",
         cc: draft.cc ?? "",
         bcc: draft.bcc ?? "",
@@ -309,13 +241,23 @@ export function InlineComposer({
     } catch { /* discard is best-effort */ }
   };
 
+  const switchingDraft = pendingAgent && pendingAgent.draft_id !== draft.draft_id;
   const applyAgentUpdate = () => {
     if (!pendingAgent) return;
-    if (saveTimerRef.current) { clearTimeout(saveTimerRef.current); saveTimerRef.current = null; }
-    onDraftChange(pendingAgent);
+    applyDraft(pendingAgent);
     setPendingAgent(null);
-    localDirtyRef.current = false;
   };
+
+  if (loadingDraft) {
+    return (
+      <div ref={hydrateDraft}>
+        <button onClick={onBack} style={composerBackBtnStyle}>← Back to inbox</button>
+        {hydrationFailed ? (
+          <p role="alert">Unable to load draft. <button onClick={retryHydration}>Retry</button></p>
+        ) : <p role="status">Loading draft…</p>}
+      </div>
+    );
+  }
 
   if (saveStatus.kind === "sent") {
     return (
@@ -328,7 +270,6 @@ export function InlineComposer({
     );
   }
 
-  const effectiveThread = localThread || thread;
   const allMsgs = effectiveThread?.messages ?? [];
   const sentMessages = allMsgs;
   const first = sentMessages[0] ?? allMsgs[0];
@@ -340,7 +281,7 @@ export function InlineComposer({
         ← Back to inbox
       </button>
 
-      <h2 style={composerSubjectStyle}>{subject}</h2>
+      <h2 ref={loadConversation} style={composerSubjectStyle}>{subject}</h2>
 
       {loadingThread && (
         <div style={{ color: "#5f6368", fontSize: 13, padding: "8px 0" }}>Loading conversation…</div>
@@ -351,14 +292,14 @@ export function InlineComposer({
 
       {pendingAgent && (
         <div style={composerAgentBanner}>
-          <span>Agent updated this draft.</span>
-          <button onClick={applyAgentUpdate} style={composerAgentApplyBtn}>Apply</button>
+          <span>{switchingDraft ? "The agent opened another draft. Switching discards your unsaved edits." : "Agent updated this draft."}</span>
+          <button onClick={applyAgentUpdate} style={composerAgentApplyBtn}>{switchingDraft ? "Switch draft" : "Apply"}</button>
           <button onClick={() => setPendingAgent(null)} style={composerAgentKeepBtn}>Keep mine</button>
         </div>
       )}
 
       {/* --- Compose card (Gmail Material 3 elevation) --- */}
-      <div style={composerCardStyle}>
+      <div ref={connectPreviewOwner} style={composerCardStyle}>
         <div style={composerFieldRow}>
           <span style={composerFieldLabel}>To</span>
           <input
@@ -404,7 +345,7 @@ export function InlineComposer({
               <div
                 key={`existing-${i}`}
                 style={{ ...attachmentChipStyle, cursor: isPreviewable(att.mime_type) ? "pointer" : "default" }}
-                onClick={() => isPreviewable(att.mime_type) && previewExistingAttachment(att)}
+                onClick={() => isPreviewable(att.mime_type) && previewAttachment(att)}
                 title={isPreviewable(att.mime_type) ? "Click to preview" : att.filename}
               >
                 <PaperclipHorizontal size={12} style={{ marginRight: 4, flexShrink: 0 }} />
@@ -422,7 +363,7 @@ export function InlineComposer({
               <div
                 key={`new-${i}`}
                 style={{ ...attachmentChipStyle, cursor: isPreviewable(att.mime_type) ? "pointer" : "default" }}
-                onClick={() => isPreviewable(att.mime_type) && previewNewAttachment(att)}
+                onClick={() => isPreviewable(att.mime_type) && previewAttachment({ ...att, data: att.data_base64 })}
                 title={isPreviewable(att.mime_type) ? "Click to preview" : att.filename}
               >
                 <PaperclipHorizontal size={12} style={{ marginRight: 4, flexShrink: 0 }} />

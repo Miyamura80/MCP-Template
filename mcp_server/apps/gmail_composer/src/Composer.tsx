@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useMemo, useRef, useState } from "react";
 import type {
   Draft,
   DraftAttachment,
@@ -51,7 +51,7 @@ type ComposerProps = {
 
 export function Composer({ mcpApp }: ComposerProps) {
   const isMobile = useIsMobile();
-  const [draft, setDraft] = useState<Draft | null>(null);
+  const [draft, setDraftState] = useState<Draft | null>(null);
   const [showCcBcc, setShowCcBcc] = useState(false);
   const [saveStatus, setSaveStatus] = useState<SaveStatus>({ kind: "idle" });
   const [sent, setSent] = useState<SentState | null>(null);
@@ -64,7 +64,11 @@ export function Composer({ mcpApp }: ComposerProps) {
   // RPC resolves): blocks autosave + attachment ops against the terminal draft.
   const closingRef = useRef(false);
   const draftRef = useRef<Draft | null>(null);
-  const bodyRef = useRef<HTMLTextAreaElement | null>(null);
+  const setDraft = useCallback((update: React.SetStateAction<Draft | null>) => {
+    const next = typeof update === "function" ? update(draftRef.current) : update;
+    draftRef.current = next;
+    setDraftState(next);
+  }, []);
   // The last server-confirmed attachment set - the authoritative keep-list a
   // whole-set-replace save must echo back. Advanced only by server responses
   // (never by optimistic UI), so concurrent mutations build on committed state.
@@ -82,27 +86,18 @@ export function Composer({ mcpApp }: ComposerProps) {
     return run;
   };
 
-  useEffect(() => {
-    draftRef.current = draft;
-  }, [draft]);
-
   // On mobile the body grows to fit its content so there is no inner scroll
   // region competing with the page scroll - the whole iframe scrolls naturally
   // under a finger drag. Desktop keeps its fixed height and own scrollbar.
-  useAutoGrow(bodyRef, draft?.body ?? "", isMobile);
+  const growBody = useAutoGrow(draft?.body ?? "", isMobile);
 
-  useEffect(() => {
+  const connectComposer = useCallback((node: HTMLDivElement | null) => {
+    if (!node) return;
     const handler = (raw: unknown) => {
       const incoming = extractDraft(raw);
       if (!incoming) return;
       const current = draftRef.current;
-      if (!current) {
-        setDraft(incoming);
-        attachmentsRef.current = incoming.attachments ?? [];
-        localDirtyRef.current = false;
-        return;
-      }
-      if (localDirtyRef.current && !fieldsEqual(current, incoming)) {
+      if (current && localDirtyRef.current && !fieldsEqual(current, incoming)) {
         setPendingAgent(incoming);
         return;
       }
@@ -116,7 +111,7 @@ export function Composer({ mcpApp }: ComposerProps) {
         mcpApp.ontoolresult = undefined;
       }
     };
-  }, [mcpApp]);
+  }, [mcpApp, setDraft]);
 
   // Best-effort: host support for `ui/update-model-context` varies (the MCP
   // Apps extension is young), and the send/discard that triggered the push
@@ -181,9 +176,9 @@ export function Composer({ mcpApp }: ComposerProps) {
   };
 
   const updateField = (key: keyof Draft, value: string) => {
-    if (!draft) return;
-    const next: Draft = { ...draft, [key]: value };
-    setDraft(next);
+    const current = draftRef.current;
+    if (!current) return;
+    setDraft({ ...current, [key]: value });
     localDirtyRef.current = true;
     scheduleAutoSave();
   };
@@ -283,59 +278,51 @@ export function Composer({ mcpApp }: ComposerProps) {
   const keepLocal = () => setPendingAgent(null);
 
   // Thread context: fetch when draft has a thread_id
-  const [thread, setThread] = useState<Thread | null>(null);
   // `null` means "follow the viewport default": collapsed on mobile so the
   // reply box is reachable without scrolling past a long thread, expanded on
   // desktop. Once the user toggles, their explicit choice sticks.
   const [threadCollapsed, setThreadCollapsed] = useState<boolean | null>(null);
   const threadCollapsedEffective = threadCollapsed ?? isMobile;
-  const fetchedThreadRef = useRef<string | null>(null);
-
-  useEffect(() => {
-    if (!draft?.thread_id) {
-      setThread(null);
-      fetchedThreadRef.current = null;
-      return;
-    }
-    if (draft.thread_id === fetchedThreadRef.current) return;
-    const tid = draft.thread_id;
-    setThread(null);
+  const threadId = draft?.thread_id;
+  const draftId = draft?.draft_id;
+  const request = useMemo(() => ({ mcpApp, draftId, threadId }), [mcpApp, draftId, threadId]);
+  const [threadResult, setThreadResult] = useState<{ request: typeof request; thread: Thread } | null>(null);
+  const thread = threadResult?.request === request ? threadResult.thread : null;
+  const loadConversation = useCallback((node: HTMLElement | null) => {
+    const { mcpApp, threadId } = request;
+    if (!node || !threadId) return;
     let cancelled = false;
-    mcpApp
-      .callServerTool({
-        name: "gmail_composer_get_thread",
-        arguments: { thread_id: tid },
-      })
-      .then((raw) => {
-        if (cancelled) return;
-        fetchedThreadRef.current = tid;
-        const data = extractThread(raw);
-        if (data) setThread(data);
-      })
-      .catch(() => {});
+    void mcpApp.callServerTool({
+      name: "gmail_composer_get_thread",
+      arguments: { thread_id: threadId },
+    }).then((raw) => {
+      if (cancelled) return;
+      const data = extractThread(raw);
+      if (data) setThreadResult({ request, thread: data });
+    }).catch(() => {});
     return () => { cancelled = true; };
-  }, [draft?.thread_id, mcpApp]);
+  }, [request]);
 
   if (sent) {
     return (
-      <div style={containerStyle}>
+      <div ref={connectComposer} style={containerStyle}>
         <div style={successStyle}>Sent &#10003; - message_id: {sent.message_id}</div>
       </div>
     );
   }
   if (discarded) {
     return (
-      <div style={containerStyle}>
+      <div ref={connectComposer} style={containerStyle}>
         <div style={mutedStyle}>Discarded.</div>
       </div>
     );
   }
   if (!draft) {
-    return <div style={containerStyle}>Waiting for draft…</div>;
+    return <div ref={connectComposer} style={containerStyle}>Waiting for draft…</div>;
   }
 
   return (
-    <div style={containerStyle}>
+    <div ref={connectComposer} style={containerStyle}>
       {thread && thread.messages.length > 0 && (
         <ThreadPanel
           thread={thread}
@@ -347,7 +334,7 @@ export function Composer({ mcpApp }: ComposerProps) {
         />
       )}
 
-      <header style={headerStyle}>
+      <header ref={loadConversation} style={headerStyle}>
         <h2 style={{ margin: 0, fontSize: 18 }}>Draft</h2>
         <span style={statusStyle(saveStatus)} data-testid="save-status">
           {renderStatus(saveStatus)}
@@ -420,7 +407,7 @@ export function Composer({ mcpApp }: ComposerProps) {
       </Row>
 
       <textarea
-        ref={bodyRef}
+        ref={growBody}
         value={draft.body ?? ""}
         onChange={(e) => updateField("body", e.target.value)}
         rows={14}
