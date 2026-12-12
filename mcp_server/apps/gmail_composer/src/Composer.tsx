@@ -1,4 +1,4 @@
-import { useCallback, useRef, useState } from "react";
+import { useCallback, useMemo, useRef, useState } from "react";
 import type {
   Draft,
   DraftAttachment,
@@ -278,15 +278,18 @@ export function Composer({ mcpApp }: ComposerProps) {
   const keepLocal = () => setPendingAgent(null);
 
   // Thread context: fetch when draft has a thread_id
-  const [threadResult, setThreadResult] = useState<{ id: string; thread: Thread } | null>(null);
   // `null` means "follow the viewport default": collapsed on mobile so the
   // reply box is reachable without scrolling past a long thread, expanded on
   // desktop. Once the user toggles, their explicit choice sticks.
   const [threadCollapsed, setThreadCollapsed] = useState<boolean | null>(null);
   const threadCollapsedEffective = threadCollapsed ?? isMobile;
   const threadId = draft?.thread_id;
-  const thread = threadResult?.id === threadId ? threadResult?.thread : null;
+  const draftId = draft?.draft_id;
+  const request = useMemo(() => ({ mcpApp, draftId, threadId }), [mcpApp, draftId, threadId]);
+  const [threadResult, setThreadResult] = useState<{ request: typeof request; thread: Thread } | null>(null);
+  const thread = threadResult?.request === request ? threadResult.thread : null;
   const loadConversation = useCallback((node: HTMLElement | null) => {
+    const { mcpApp, threadId } = request;
     if (!node || !threadId) return;
     let cancelled = false;
     void mcpApp.callServerTool({
@@ -295,10 +298,10 @@ export function Composer({ mcpApp }: ComposerProps) {
     }).then((raw) => {
       if (cancelled) return;
       const data = extractThread(raw);
-      if (data) setThreadResult({ id: threadId, thread: data });
+      if (data) setThreadResult({ request, thread: data });
     }).catch(() => {});
     return () => { cancelled = true; };
-  }, [mcpApp, threadId]);
+  }, [request]);
 
   if (sent) {
     return (

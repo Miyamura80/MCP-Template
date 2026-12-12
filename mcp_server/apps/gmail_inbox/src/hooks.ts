@@ -12,13 +12,15 @@ export function useIsNarrow(breakpoint = 640): boolean {
 }
 
 export function useConversation(mcpApp: McpAppLike, threadId: string | undefined, thread: Thread | null) {
-  const [threadResult, setThreadResult] = useState<{ id: string; thread: Thread | null } | null>(null);
   const suppliedThread = !threadId || thread?.thread_id === threadId ? thread : null;
   const needsThread = Boolean(threadId && !suppliedThread);
-  const matchingResult = threadResult?.id === threadId ? threadResult : null;
+  const request = useMemo(() => ({ mcpApp, threadId, needsThread }), [mcpApp, threadId, needsThread]);
+  const [threadResult, setThreadResult] = useState<{ request: typeof request; thread: Thread | null } | null>(null);
+  const matchingResult = threadResult?.request === request ? threadResult : null;
   const loadingThread = needsThread && !matchingResult;
   const effectiveThread = suppliedThread ?? matchingResult?.thread;
   const loadConversation = useCallback((node: HTMLHeadingElement | null) => {
+    const { mcpApp, threadId, needsThread } = request;
     if (!node || !threadId || !needsThread) return;
     let cancelled = false;
     void (async () => {
@@ -31,9 +33,9 @@ export function useConversation(mcpApp: McpAppLike, threadId: string | undefined
         const data = extractStructuredContent<Thread>(result);
         if (data && Array.isArray(data.messages)) loaded = data;
       } catch { /* thread context is optional */ }
-      if (!cancelled) setThreadResult({ id: threadId, thread: loaded });
+      if (!cancelled) setThreadResult({ request, thread: loaded });
     })();
     return () => { cancelled = true; };
-  }, [mcpApp, needsThread, threadId]);
+  }, [request]);
   return { effectiveThread, loadingThread, loadConversation };
 }

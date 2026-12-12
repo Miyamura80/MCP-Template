@@ -14,7 +14,7 @@ import { errMsg, extractStructuredContent } from "../../_shared/toolResult";
 import { curationToThreads, extractDraft } from "./helpers";
 import { useIsNarrow } from "./hooks";
 import { ThreadReader } from "./ThreadReader";
-import { InlineComposer } from "./InlineComposer";
+import { InlineComposer, type DraftEditor } from "./InlineComposer";
 import { InboxList } from "./InboxList";
 import {
   aiReplyStyles,
@@ -65,8 +65,10 @@ export function Inbox({ mcpApp, resultBuffer }: InboxProps) {
   const [error, setError] = useState<string | null>(null);
   const [showScores, setShowScores] = useState(true);
   const [composerDraft, setComposerDraft] = useState<ComposerDraft | null>(null);
+  const draftEditor = useRef<DraftEditor>(null);
   const openComposer = useCallback((draft: ComposerDraft) => {
-    setComposerDraft(draft);
+    if (draftEditor.current) draftEditor.current.receiveDraft(draft);
+    else setComposerDraft(draft);
     setViewMode("reader");
   }, []);
   const [previousNarrow, setPreviousNarrow] = useState(narrow);
@@ -385,6 +387,7 @@ export function Inbox({ mcpApp, resultBuffer }: InboxProps) {
     <>
       {composerDraft ? (
         <InlineComposer
+          ref={draftEditor}
           key={composerDraft.draft_id}
           draft={composerDraft}
           thread={thread}
