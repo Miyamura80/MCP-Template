@@ -725,7 +725,6 @@ def _pruned_path_groups(config: OnboardingConfig) -> dict[str, list[str]]:
             [
                 "docs",
                 ".github/workflows/docs-lint.yaml",
-                ".github/workflows/jules-sync-translations.yml",
             ],
         ),
         (
